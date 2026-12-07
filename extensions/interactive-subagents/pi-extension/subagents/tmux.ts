@@ -8,7 +8,8 @@
  *
  * Panes are identified by tmux pane ids (e.g. `%12`). Splits always target
  * the parent pi's pane (`$TMUX_PANE`) so they follow the agent rather than
- * the user's focus.
+ * the user's focus. Worker scouts/researchers split above their worker;
+ * other children split to the right.
  */
 import { execFile, execFileSync } from "node:child_process";
 import { promisify } from "node:util";
@@ -69,53 +70,42 @@ export function shellEscape(s: string): string {
 
 // ── Pane layout ──
 
-/**
- * tmux layout applied to the subagent window to keep panes evenly sized.
- * Switchable: "even-horizontal" (equal columns, matches Ctrl+b Alt+1),
- * "main-vertical" (big main pane + tiled column), "tiled" (grid).
- */
-const SUBAGENT_TMUX_LAYOUT = "even-horizontal";
+/** Preserve each worker's column: never select a window-wide tmux layout. */
+export function directionForSubagent(parentAgent?: string, childAgent?: string): "right" | "up" {
+  return parentAgent === "worker" && (childAgent === "scout" || childAgent === "researcher")
+    ? "up"
+    : "right";
+}
 
-let rebalanceTimer: ReturnType<typeof setTimeout> | null = null;
-
-/**
- * Re-balance subagent panes so repeated splits don't leave them lopsided.
- * tmux halves the target pane on every split and dumps freed space onto a
- * neighbor on close, so without this panes drift to wildly uneven widths.
- * Applies SUBAGENT_TMUX_LAYOUT to the parent pi window. Debounced so a burst
- * of parallel spawns or staggered exits collapses into a single layout call,
- * and non-fatal: a cosmetic resize must never break spawning or watching.
- */
-function rebalanceSurfaces(hintPane?: string): void {
-  // Prefer the parent pi pane (stable; survives a closing subagent pane).
-  const target = process.env.TMUX_PANE ?? hintPane;
-  if (!target) return;
-  if (rebalanceTimer) clearTimeout(rebalanceTimer);
-  rebalanceTimer = setTimeout(() => {
-    rebalanceTimer = null;
-    try {
-      // -t <pane> resolves to that pane's window; does not change focus.
-      execFileSync("tmux", ["select-layout", "-t", target, SUBAGENT_TMUX_LAYOUT], {
-        encoding: "utf8",
-      });
-    } catch {
-      // Pane/window may be gone; balancing is best-effort.
-    }
-  }, 120);
+/** Build a detached, explicitly targeted split without changing keyboard focus. */
+export function splitWindowArgs(
+  direction: "left" | "right" | "up" | "down",
+  fromSurface?: string,
+): string[] {
+  const args = ["split-window", "-d"];
+  args.push(direction === "left" || direction === "right" ? "-h" : "-v");
+  if (direction === "left" || direction === "up") args.push("-b");
+  if (fromSurface) args.push("-t", fromSurface);
+  args.push("-P", "-F", "#{pane_id}");
+  return args;
 }
 
 // ── Surface primitives ──
 
 /**
- * Create a new pane for a subagent: a right split off the parent pi's pane,
- * so new panes follow the agent rather than the user's focus.
+ * Create a new pane off the parent pi's pane. Worker scouts/researchers
+ * split above their worker; all other agents split to the right. Neither
+ * spawning nor closing a pane reflows the entire tmux window.
  * See https://github.com/HazAT/pi-interactive-subagents/issues/12
  *
  * Returns the new pane id (e.g. `%12`).
  */
-export function createSurface(name: string): string {
-  void name; // tmux panes are not named; the pi process inside shows its own title.
-  return createSurfaceSplit(name, "right", process.env.TMUX_PANE);
+export function createSurface(name: string, agent?: string): string {
+  return createSurfaceSplit(
+    name,
+    directionForSubagent(process.env.PI_SUBAGENT_AGENT, agent),
+    process.env.TMUX_PANE,
+  );
 }
 
 /**
@@ -130,26 +120,29 @@ export function createSurfaceSplit(
   void name;
   requireTmux();
 
-  const args = ["split-window", "-d"];
-  if (direction === "left" || direction === "right") {
-    args.push("-h");
-  } else {
-    args.push("-v");
-  }
-  if (direction === "left" || direction === "up") {
-    args.push("-b");
-  }
-  if (fromSurface) {
-    args.push("-t", fromSurface);
-  }
-  args.push("-P", "-F", "#{pane_id}");
-
-  const pane = execFileSync("tmux", args, { encoding: "utf8" }).trim();
+  const pane = execFileSync("tmux", splitWindowArgs(direction, fromSurface), {
+    encoding: "utf8",
+  }).trim();
   if (!pane.startsWith("%")) {
     throw new Error(`Unexpected tmux split-window output: ${pane}`);
   }
 
-  rebalanceSurfaces(pane);
+  // psmux accepts -b but (unlike tmux) still puts a vertical split below its
+  // target. Check the actual geometry and swap only when it ignored -b. Use
+  // window-qualified pane indices: psmux may not resolve a new pane's %id in
+  // swap-pane even though it printed that id from split-window.
+  if (direction === "up" && fromSurface) {
+    const window = execFileSync("tmux", ["display-message", "-p", "-t", fromSurface, "#{session_name}:#{window_index}"], { encoding: "utf8" }).trim();
+    const rows = execFileSync("tmux", ["list-panes", "-t", window, "-F", "#{pane_id} #{pane_index} #{pane_top}"], { encoding: "utf8" })
+      .trim().split("\n").map((row) => row.trim().split(" "));
+    const parent = rows.find((row) => row[0] === fromSurface);
+    const child = rows.find((row) => row[0] === pane);
+    if (!parent || !child) throw new Error(`Cannot locate split panes ${fromSurface} and ${pane} for layout correction.`);
+    if (Number(child[2]) > Number(parent[2])) {
+      execFileSync("tmux", ["swap-pane", "-d", "-s", `${window}.${child[1]}`, "-t", `${window}.${parent[1]}`], { encoding: "utf8" });
+    }
+  }
+
   return pane;
 }
 
@@ -235,7 +228,6 @@ export async function readScreenAsync(surface: string, lines = 50): Promise<stri
 export function closeSurface(surface: string): void {
   requireTmux();
   execFileSync("tmux", ["kill-pane", "-t", surface], { encoding: "utf8" });
-  rebalanceSurfaces();
 }
 
 // ── Exit polling ──

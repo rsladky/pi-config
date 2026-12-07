@@ -1,11 +1,32 @@
 import { test } from "node:test";
 import { strict as assert } from "node:assert";
-import { readyTasks, validateTasks, amendTasks, prepare, integrate, git, assertClean, type Task, type TaskRun } from "./workflow.ts";
+import { readyTasks, validateTasks, amendTasks, prepare, integrate, cleanupIntegratedTask, git, assertClean, retryRun, respawnRun, workerName, type Task, type TaskRun } from "./workflow.ts";
 import { mkdtempSync, writeFileSync, rmSync, mkdirSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 const task = (id: string, dependsOn: string[] = [], files = [`src/${id}.ts`]): Task =>
   ({ id, title: id, description: `Implement ${id}`, dependsOn, files, tests: ["node --test"] });
+test("retry resumes an existing session, or replaces a missing one without losing its worktree", () => {
+  const parent = mkdtempSync(join(tmpdir(), "pi-plan-retry-"));
+  try {
+    const failed: TaskRun = { status: "failed", spawned: true, worktree: parent, branch: "branch", base: "base" };
+    const resumed = retryRun(failed);
+    assert.equal(resumed.status, "running");
+    assert.equal(resumed.retryPending, true);
+    assert.equal(workerName("plan", "contract", resumed), "plan-contract");
+    const replacement = respawnRun(resumed);
+    assert.equal(replacement.status, "prepared");
+    assert.equal(replacement.worktree, parent);
+    assert.equal(replacement.branch, failed.branch);
+    assert.equal(replacement.base, failed.base);
+    assert.equal(workerName("plan", "contract", replacement), "plan-contract-retry-1");
+    assert.throws(() => respawnRun(replacement), /Only a retried worker/);
+    const second = respawnRun(retryRun({ ...replacement, status: "failed", spawned: true }));
+    assert.equal(workerName("plan", "contract", second), "plan-contract-retry-2");
+    assert.equal(retryRun({ ...failed, spawned: false }).status, "prepared");
+    assert.throws(() => retryRun({ status: "failed", worktree: join(parent, "missing") }), /retain its worktree/);
+  } finally { rmSync(parent, { recursive: true, force: true }); }
+});
 test("topological scheduling releases dependents after integration", () => {
   const tasks = [task("core"), task("api", ["core"]), task("ui", ["core"])];
   validateTasks(tasks);
@@ -65,7 +86,11 @@ test("isolated worker commit integrates only owned files and preserves main bran
     const integrated = integrate(root, run, spec, planPath);
     assert.equal(git(root, "rev-parse", "HEAD"), integrated);
     assert.equal(git(root, "show", "HEAD:feature.txt"), "done");
-    git(root, "worktree", "remove", run.worktree!);
+    const workerCommit = git(run.worktree!, "rev-parse", "HEAD");
+    assert.notEqual(workerCommit, integrated); // Cherry-picked commits are not ancestors of main.
+    cleanupIntegratedTask(root, run, workerCommit);
+    assert.throws(() => git(root, "rev-parse", "--verify", `refs/heads/${run.branch}`));
+    assert.equal(git(root, "worktree", "list", "--porcelain").includes(run.worktree!), false);
   } finally { rmSync(parent, { recursive: true, force: true }); }
 });
 
@@ -168,6 +193,27 @@ test("approved plan revisions coexist as untracked files during later worker dis
   } finally { rmSync(parent, { recursive: true, force: true }); }
 });
 
+test("cleanup refuses an unexpected worker branch tip and keeps the worktree", () => {
+  const parent = mkdtempSync(join(tmpdir(), "pi-plan-cleanup-"));
+  const root = join(parent, "repo");
+  try {
+    git(parent, "init", "repo");
+    git(root, "config", "user.name", "Test");
+    git(root, "config", "user.email", "test@example.com");
+    writeFileSync(join(root, "base.txt"), "base\n");
+    git(root, "add", "."); git(root, "commit", "-m", "base");
+    const spec = task("worker", [], ["feature.txt"]);
+    const run = prepare(root, "cleanup-smoke", spec, join(root, ".agent", "plans", "TEST.md"));
+    writeFileSync(join(run.worktree!, "feature.txt"), "done\n");
+    const stale = git(run.worktree!, "rev-parse", "HEAD");
+    integrate(root, run, spec, join(root, ".agent", "plans", "TEST.md"));
+    assert.throws(() => cleanupIntegratedTask(root, run, stale), /changed after integration/);
+    assert.equal(git(root, "rev-parse", "--verify", `refs/heads/${run.branch}`), git(run.worktree!, "rev-parse", "HEAD"));
+    assert.doesNotThrow(() => git(run.worktree!, "status", "--porcelain"));
+    cleanupIntegratedTask(root, run, git(run.worktree!, "rev-parse", "HEAD"));
+  } finally { rmSync(parent, { recursive: true, force: true }); }
+});
+
 test("conflict: cherry-pick abort leaves main branch unchanged", () => {
   const parent = mkdtempSync(join(tmpdir(), "pi-plan-conflict-"));
   const root = join(parent, "repo"), planPath = join(root, ".agent", "plans", "FEATURE.md");
@@ -188,6 +234,7 @@ test("conflict: cherry-pick abort leaves main branch unchanged", () => {
     assert.equal(git(root, "rev-parse", "HEAD"), mainHead);
     assert.equal(readFileSync(join(root, "shared.txt"), "utf8"), "main\n");
     assert.equal(git(root, "status", "--porcelain"), "");
+    assert.equal(git(root, "rev-parse", "--verify", `refs/heads/${run.branch}`), git(run.worktree!, "rev-parse", "HEAD"));
     git(root, "worktree", "remove", run.worktree!);
   } finally { rmSync(parent, { recursive: true, force: true }); }
 });

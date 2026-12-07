@@ -1,10 +1,26 @@
 import { execFileSync } from "node:child_process";
-import { existsSync } from "node:fs";
+import { existsSync, realpathSync } from "node:fs";
 import { isAbsolute, relative, resolve, sep } from "node:path";
 
 export type Task = { id: string; title: string; description: string; dependsOn: string[]; files: string[]; tests: string[] };
 export type TaskStatus = "pending" | "prepared" | "running" | "integrated" | "failed";
-export type TaskRun = { status: TaskStatus; branch?: string; worktree?: string; base?: string; commit?: string; error?: string; spawned?: boolean };
+export type TaskRun = { status: TaskStatus; branch?: string; worktree?: string; base?: string; commit?: string; error?: string; spawned?: boolean; retryPending?: boolean; workerAttempt?: number };
+
+export function workerName(slug: string, id: string, run: TaskRun): string {
+  return `${slug}-${id}${run.workerAttempt ? `-retry-${run.workerAttempt}` : ""}`;
+}
+
+export function retryRun(run: TaskRun): TaskRun {
+  if (run.status !== "failed" || !run.worktree || !existsSync(run.worktree))
+    throw new Error("Failed task must retain its worktree before retrying.");
+  return { ...run, status: run.spawned ? "running" : "prepared", error: undefined, retryPending: !!run.spawned };
+}
+
+export function respawnRun(run: TaskRun): TaskRun {
+  if (run.status !== "running" || !run.spawned || !run.retryPending || !run.worktree || !existsSync(run.worktree))
+    throw new Error("Only a retried worker whose session is missing can be replaced in its existing worktree.");
+  return { ...run, status: "prepared", spawned: false, retryPending: false, workerAttempt: (run.workerAttempt ?? 0) + 1 };
+}
 const ID = /^[a-z][a-z0-9-]{0,39}$/;
 
 export function validateTasks(tasks: Task[]): void {
@@ -122,6 +138,13 @@ export function prepare(root: string, slug: string, task: Task, planPath: string
   return { status: "prepared", branch, worktree, base };
 }
 
+function sameWorktreePath(a: string, b: string): boolean {
+  // Git prints forward slashes on Windows, while Node's path.resolve uses backslashes.
+  // Resolve both through the filesystem, retaining the protection against a different worktree.
+  const left = realpathSync.native(a), right = realpathSync.native(b);
+  return process.platform === "win32" ? left.toLowerCase() === right.toLowerCase() : left === right;
+}
+
 function owned(file: string, task: Task): boolean {
   return task.files.some((path) => file === path || file.startsWith(`${path}/`));
 }
@@ -130,8 +153,10 @@ export function integrate(root: string, run: TaskRun, task: Task, planPath: stri
   if (!run.worktree || !run.base || !run.branch) throw new Error("Task has no prepared worktree.");
   assertClean(root, planPath, true);
   const worker = run.worktree;
-  if (git(worker, "rev-parse", "--show-toplevel") !== worker || git(worker, "branch", "--show-current") !== run.branch)
-    throw new Error(`${task.id}: worker worktree or branch changed; refusing integration.`);
+  const actualWorktree = git(worker, "rev-parse", "--show-toplevel");
+  const actualBranch = git(worker, "branch", "--show-current");
+  if (!sameWorktreePath(actualWorktree, worker) || actualBranch !== run.branch)
+    throw new Error(`${task.id}: worker worktree or branch changed (expected ${worker} @ ${run.branch}; got ${actualWorktree} @ ${actualBranch}); refusing integration.`);
   git(worker, "merge-base", "--is-ancestor", run.base, "HEAD");
   let commits = git(worker, "rev-list", "--reverse", `${run.base}..HEAD`).split("\n").filter(Boolean);
   if (commits.length > 1) throw new Error(`${task.id}: expected at most one worker commit (found ${commits.length}).`);
@@ -160,4 +185,23 @@ export function integrate(root: string, run: TaskRun, task: Task, planPath: stri
     throw new Error(`Integration conflict for ${task.id}; cherry-pick aborted. Resolve or rebase the worker branch before retrying. ${String(error)}`);
   }
   return git(root, "rev-parse", "HEAD");
+}
+
+/** Remove only the worktree and branch created for a successfully integrated task. */
+export function cleanupIntegratedTask(root: string, run: TaskRun, workerCommit: string): void {
+  if (!run.worktree || !run.branch?.startsWith("pi-plan/") || !/^[0-9a-f]{40,64}$/.test(workerCommit))
+    throw new Error("Missing or invalid plan worker cleanup identity.");
+  const worker = run.worktree;
+  if (!sameWorktreePath(git(worker, "rev-parse", "--show-toplevel"), worker) ||
+      git(worker, "branch", "--show-current") !== run.branch ||
+      git(worker, "rev-parse", "HEAD") !== workerCommit)
+    throw new Error("Worker worktree or branch changed after integration; cleanup refused.");
+  assertClean(worker);
+  git(root, "worktree", "remove", worker);
+  // Cherry-picks create a different commit, so git branch -d cannot remove this
+  // branch. Force-delete only the exact, now-unchecked-out worker commit.
+  const ref = `refs/heads/${run.branch}`;
+  if (git(root, "rev-parse", "--verify", ref) !== workerCommit)
+    throw new Error(`Worker branch ${run.branch} changed after worktree removal; cleanup refused.`);
+  git(root, "branch", "-D", "--", run.branch);
 }

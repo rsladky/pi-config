@@ -2,7 +2,15 @@
 /*
 !/.gitignore
 !/README.md
+!/AGENTS.md
 !/settings.json
+!/skills/
+/skills/**
+!/skills/**/
+!/skills/**/*.md
+!/skills/**/*.py
+!/skills/**/*.html
+!/skills/**/LICENSE.txt
 !/extensions/
 /extensions/**
 !/extensions/*/

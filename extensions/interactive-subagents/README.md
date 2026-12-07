@@ -6,7 +6,7 @@ Async subagents for [pi](https://github.com/badlogic/pi-mono), running in tmux p
 
 ## How it works
 
-`subagent()` returns immediately. The sub-agent runs in its own tmux pane — a right split off the parent pi pane, so pane creation never steals keyboard focus. A live widget above the input tracks every running sub-agent, and when one finishes, its result is steered into the main session as a notification that triggers a new turn.
+`subagent()` returns immediately. The sub-agent runs in its own tmux pane. Workers (and agents launched directly by the orchestrator) split to the right of their parent. A scout or researcher launched by a worker splits **above that worker**, in its column; multiple children stack above the same worker. On psmux, which ignores `split-window -b` for vertical splits, the extension corrects the position after splitting. Splits target the spawning pi pane, not the focused pane, and never steal keyboard focus. A live widget above the input tracks every running sub-agent, and when one finishes, its result is steered into the main session as a notification that triggers a new turn.
 
 ```
 ╭─ Subagents ──────────────────────────── 2 running ─╮
@@ -17,7 +17,7 @@ Async subagents for [pi](https://github.com/badlogic/pi-mono), running in tmux p
 
 Spawn several in parallel — they run concurrently and steer results back independently as each finishes.
 
-Panes are kept evenly sized: the extension re-applies an `even-horizontal` layout after every spawn and exit (debounced). The layout is a single constant, `SUBAGENT_TMUX_LAYOUT` in `pi-extension/subagents/tmux.ts` — change it to any named tmux layout (`main-vertical`, `tiled`, …).
+The extension does **not** apply a window-wide tmux layout when panes spawn or exit: this preserves each worker's column and its vertical children. Column widths may become uneven. If the terminal is too short to fit another stacked pane, tmux rejects the split instead of moving the child to another column. Resuming a finished scout or researcher under a worker uses the same placement rule.
 
 If your shell startup is slow and launch commands get dropped before the prompt is ready, raise the delay:
 

@@ -6,9 +6,9 @@ import { getMarkdownTheme, type ExtensionAPI, type ExtensionContext } from "@ear
 import { Markdown, matchesKey, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import { formatPlanTable, planRows, visibleRows, type PlanRow } from "./display.ts";
-import { purposeFilename, unusedPlanPath } from "./plan-files.ts";
+import { planSlug, purposeFilename, unusedPlanPath } from "./plan-files.ts";
 import { planStatus } from "./status.ts";
-import { amendTasks, assertClean, git, integrate, prepare, readyTasks, validateTasks, type DependencyChange, type Task, type TaskRun } from "./workflow.ts";
+import { amendTasks, assertClean, cleanupIntegratedTask, git, integrate, prepare, readyTasks, validateTasks, type DependencyChange, type Task, type TaskRun, retryRun, respawnRun, workerName } from "./workflow.ts";
 
 type Phase = "off" | "planning" | "dispatch";
 type PlanState = {
@@ -21,7 +21,7 @@ type PlanState = {
 };
 const ENTRY = "project-plan-state";
 const PLAN_TOOLS = new Set(["read", "grep", "find", "ls", "ask_user_question", "web_fetch", "web_search", "propose_plan"]);
-const DISPATCH_TOOLS = new Set(["read", "ask_user_question", "subagent", "subagent_message", "plan_prepare_task", "plan_integrate_task", "plan_fail_task", "plan_retry_task", "plan_verify", "plan_status", "plan_propose_amendment"]);
+const DISPATCH_TOOLS = new Set(["read", "ask_user_question", "subagent", "subagent_message", "plan_prepare_task", "plan_integrate_task", "plan_fail_task", "plan_retry_task", "plan_respawn_task", "plan_verify", "plan_status", "plan_propose_amendment"]);
 function testArgs(command: string): string[] {
   const args = command.trim().split(/\s+/);
   const allowed: Record<string, string[]> = {
@@ -141,7 +141,7 @@ export default function projectPlan(pi: ExtensionAPI) {
     state.approvedHash = digest(markdown);
     state.approvedFiles = [{ path, hash: state.approvedHash }];
     state.revision = 1;
-    state.slug = `${filename.slice(0, -3).toLowerCase()}-${state.approvedHash.slice(0, 8)}`;
+    state.slug = planSlug(filename, state.approvedHash);
     state.runs = Object.fromEntries(state.draft.tasks.map((task) => [task.id, { status: "pending" }]));
     state.verified = [];
     state.phase = "dispatch";
@@ -325,7 +325,7 @@ export default function projectPlan(pi: ExtensionAPI) {
       const run = prepare(state.root, state.slug!, task, path);
       runs[task.id] = run;
       persist(); update(ctx);
-      const name = `${state.slug}-${task.id}`;
+      const name = workerName(state.slug!, task.id, run);
       const prompt = `Implement ONLY task ${task.id} (${task.title}) in your current Git worktree.\n${taskText(task)}\n\nApproved overall plan (for context only):\n${state.draft!.markdown}\n\nYou own only the listed files. Do not touch other files. Run the task tests. Do NOT git commit: the main-session orchestrator will verify ownership and create the commit on integration. Report tests and any gaps. If blocked, ask the orchestrator instead of making unrelated changes.`;
       return { content: [{ type: "text", text: `Call subagent with exactly: ${JSON.stringify({ agent: "worker", name, cwd: run.worktree, task: prompt })}` }], details: { name, cwd: run.worktree } };
     },
@@ -339,13 +339,19 @@ export default function projectPlan(pi: ExtensionAPI) {
       if (!task || (run?.status !== "running" && !(run?.status === "failed" && params.recoverFailed === true)))
         throw new Error("Task is not running. Failed tasks require explicit recoverFailed: true and user approval after reviewing worker tests.");
       const commit = integrate(state.root, run, task, path);
+      const workerCommit = git(run.worktree!, "rev-parse", "HEAD");
       runs[task.id] = { ...run, status: "integrated", commit };
       persist(); update(ctx);
-      try { git(state.root, "worktree", "remove", run.worktree!); } catch { ctx.ui.notify(`Integrated ${task.id}; clean worktree removal needs manual attention: ${run.worktree}`, "warning"); }
+      let cleanupWarning = "";
+      try { cleanupIntegratedTask(state.root, run, workerCommit); }
+      catch (error) {
+        cleanupWarning = ` Worktree/branch cleanup needs manual attention: ${String(error)}`;
+        ctx.ui.notify(`Integrated ${task.id};${cleanupWarning}`, "warning");
+      }
       const allDone = tasks.every((t) => runs[t.id]?.status === "integrated");
       state.verified = [];
       persist(); update(ctx);
-      return { content: [{ type: "text", text: `${task.id} integrated as ${commit}. ${allDone ? `All tasks integrated: run approved checks via plan_verify (${state.draft!.globalTests.join(", ")}), then /plan finish.` : `Next ready: ${readyTasks(tasks, runs).map((t) => t.id).join(", ") || "none"}.`}` }], details: { commit } };
+      return { content: [{ type: "text", text: `${task.id} integrated as ${commit}.${cleanupWarning} ${allDone ? `All tasks integrated: run approved checks via plan_verify (${state.draft!.globalTests.join(", ")}), then /plan finish.` : `Next ready: ${readyTasks(tasks, runs).map((t) => t.id).join(", ") || "none"}.`}` }], details: { commit } };
     },
   });
   pi.registerTool({
@@ -374,11 +380,24 @@ export default function projectPlan(pi: ExtensionAPI) {
       const run = runs[params.id];
       if (run?.status !== "failed") throw new Error("Task has not failed.");
       if (Object.values(runs).filter((r) => r.status === "prepared" || r.status === "running").length >= 3) throw new Error("Maximum of 3 concurrent workers.");
-      if (!run.worktree || !existsSync(run.worktree)) throw new Error("Worktree is missing; manual recovery is required.");
-      runs[params.id] = { ...run, status: run.spawned ? "running" : "prepared", error: undefined };
+      runs[params.id] = retryRun(run);
       persist(); update(ctx);
-      const name = `${state.slug}-${params.id}`;
-      return { content: [{ type: "text", text: run.spawned ? `Use subagent_message({ name: ${JSON.stringify(name)}, message: "Resume the task in your existing worktree; preserve changes, fix the failure, run tests and report the result. Do not git commit; the orchestrator will do it." }).` : `Spawn the prepared worker ${name} with cwd ${run.worktree} using subagent; the task brief is injected automatically.` }], details: {} };
+      const name = workerName(state.slug!, params.id, run);
+      return { content: [{ type: "text", text: run.spawned ? `Use subagent_message({ name: ${JSON.stringify(name)}, message: "Resume the task in your existing worktree; preserve changes, fix the failure, run tests and report the result. Do not git commit; the orchestrator will do it." }). If the session is missing, call plan_respawn_task({ id: ${JSON.stringify(params.id)} }) to launch a replacement in the same worktree.` : `Spawn the prepared worker ${name} with cwd ${run.worktree} using subagent; the task brief is injected automatically.` }], details: {} };
+    },
+  });
+  pi.registerTool({
+    name: "plan_respawn_task", label: "Replace missing plan worker", exposure: "model-only",
+    description: "After a retried worker's session is reported missing, prepare a replacement worker with a fresh name in the retained worktree. Only valid immediately after plan_retry_task on a previously spawned worker.",
+    parameters: Type.Object({ id: Type.String() }),
+    async execute(_id, params, _signal, _update, ctx) {
+      const { tasks, runs } = ensureDispatch();
+      if (!tasks.some((task) => task.id === params.id)) throw new Error(`Unknown task ${params.id}.`);
+      const next = respawnRun(runs[params.id]);
+      runs[params.id] = next;
+      persist(); update(ctx);
+      const name = workerName(state.slug!, params.id, next);
+      return { content: [{ type: "text", text: `Session missing: call subagent with agent "worker", name ${JSON.stringify(name)}, cwd ${JSON.stringify(next.worktree)} and a nonempty task. The approved task brief is injected automatically. Preserve all existing worktree changes; do not git commit.` }], details: { name, cwd: next.worktree } };
     },
   });
   pi.registerTool({
@@ -434,7 +453,7 @@ export default function projectPlan(pi: ExtensionAPI) {
         return { block: true, reason: "Amendment pending review. Use /plan approve or /plan discard before changing task execution." };
       if (event.toolName === "subagent_message") {
         const input = event.input as { name?: string };
-        const task = state.draft?.tasks.find((t) => `${state.slug}-${t.id}` === input.name);
+        const task = state.draft?.tasks.find((t) => workerName(state.slug!, t.id, state.runs?.[t.id] ?? { status: "pending" }) === input.name);
         if (!task || state.runs?.[task.id]?.status !== "running") return { block: true, reason: "Only running plan workers may receive messages." };
         return;
       }
@@ -442,7 +461,7 @@ export default function projectPlan(pi: ExtensionAPI) {
       try {
         const { tasks, runs } = ensureDispatch();
         const input = event.input as { agent?: string; name?: string; cwd?: string; task?: string };
-        const task = tasks.find((t) => `${state.slug}-${t.id}` === input.name);
+        const task = tasks.find((t) => workerName(state.slug!, t.id, runs[t.id] ?? { status: "pending" }) === input.name);
         if (!task || input.agent !== "worker" || runs[task.id]?.status !== "prepared" || input.cwd !== runs[task.id].worktree || !input.task)
           throw new Error("Spawn only the prepared worker with its assigned name and cwd.");
         input.task = `Implement the approved task ${task.id} in ${input.cwd}.\n${taskText(task)}\n\nApproved plan context:\n${state.draft!.markdown}\n\nThe plan file may be absent from this worktree; this brief is authoritative for your task. Modify ONLY owned files, run tests and report results. Do NOT run git commit: the main-session orchestrator checks ownership and creates the commit before integration. Ask for decisions when blocked.`;
@@ -467,7 +486,7 @@ export default function projectPlan(pi: ExtensionAPI) {
     if (state.phase !== "dispatch" || event.toolName !== "subagent") return;
     const details = event.details as { status?: string; agent?: string } | undefined;
     const input = event.input as { name?: string };
-    const task = state.draft?.tasks.find((t) => `${state.slug}-${t.id}` === input.name);
+    const task = state.draft?.tasks.find((t) => workerName(state.slug!, t.id, state.runs?.[t.id] ?? { status: "pending" }) === input.name);
     if (details?.status === "started" && details.agent === "worker" && task && state.runs?.[task.id]?.status === "prepared") {
       state.runs[task.id].status = "running"; state.runs[task.id].spawned = true; persist(); update(ctx);
     }
