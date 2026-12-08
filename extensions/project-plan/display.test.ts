@@ -28,6 +28,21 @@ test("all UI state labels are in English while task titles stay unchanged", () =
   assert.ok(lines.some((line) => line.includes("module — Corriger le")));
   assert.ok(lines.some((line) => line.includes("◆ Ready")));
 });
+test("both table layouts show the assigned complexity and leave older tasks unrated", () => {
+  const rows = planRows([
+    { ...task("small"), complexity: "simple" },
+    { ...task("medium"), complexity: "standard" },
+    { ...task("large"), complexity: "complex" },
+    task("legacy"),
+  ], {});
+  for (const width of [24, 68]) {
+    const table = formatPlanTable(rows, width, plain);
+    assert.match(table[1], /COMPLEXITY/);
+    for (const complexity of ["simple", "standard", "complex", "—"]) {
+      assert.ok(table.some((line) => line.split("│").slice(1, -1).some((cell) => cell.trim() === complexity || cell.trim().startsWith(`${complexity} ·`))), complexity);
+    }
+  }
+});
 test("table lines respect wide and narrow widths without losing rows", () => {
   const rows = planRows([task("contracts"), task("api", ["contracts"])], {});
   for (const width of [24, 48, 62, 100]) {

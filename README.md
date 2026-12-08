@@ -1,17 +1,33 @@
-# Configuration Pi
+# Configuration Pi pour Windows
 
-Configuration personnelle de [Pi](https://github.com/earendil-works/pi) : `settings.json`, extensions, instructions et skills.
+Cette branche contient la configuration Windows de [Pi](https://github.com/earendil-works/pi), les profils d’agents, les skills et les extensions locales. Elle ne contient ni identifiants, ni historique de sessions, ni réglages propres au PC source.
 
-## Installation
+## Installation sur un autre PC
 
-```sh
-git clone git@github.com:rsladky/pi-config.git ~/pi-config
-mkdir -p ~/.pi/agent
-ln -s ~/pi-config/settings.json ~/.pi/agent/settings.json
-ln -s ~/pi-config/extensions ~/.pi/agent/extensions
-ln -s ~/pi-config/AGENTS.md ~/.pi/agent/AGENTS.md
-ln -s ~/pi-config/skills ~/.pi/agent/skills
-cd ~/pi-config/extensions/web-fetch && npm ci
+Installer Pi avec Node.js, Git for Windows et psmux. Dans PowerShell 7, depuis le dossier où tu veux conserver le dépôt :
+
+```powershell
+git clone --branch windows git@github.com:rsladky/pi-config.git
+$repo = (Resolve-Path .\pi-config).Path
+$agent = if ($env:PI_CODING_AGENT_DIR) { $env:PI_CODING_AGENT_DIR } else { Join-Path $HOME '.pi\agent' }
+$items = 'settings.json', 'AGENTS.md', 'APPEND_SYSTEM.md', 'agents', 'extensions', 'skills'
+
+# Sur une installation neuve. Sinon, sauvegarder et fusionner ces éléments manuellement.
+foreach ($item in $items) {
+    if (Test-Path -LiteralPath (Join-Path $agent $item)) { throw "Existe déjà : $item" }
+}
+New-Item -ItemType Directory -Force -Path $agent | Out-Null
+foreach ($item in $items) {
+    Copy-Item -LiteralPath (Join-Path $repo $item) -Destination $agent -Recurse
+}
+npm ci --prefix (Join-Path $agent 'extensions\web-fetch')
 ```
 
-À faire sur une nouvelle machine, avant de créer ces fichiers ou dossiers dans `~/.pi/agent`. Adapter `shellPath` dans `settings.json` si le chemin de Bash diffère. L'identifiant `deviceId` reste local (il n'est pas copié dans le dépôt). Les identifiants (`auth.json`, notamment pour Pi et `web-search`), les sessions, l'installation de Pi et `node_modules` restent locaux et ne sont **pas publiés**. Pour `web-search`, voir `extensions/web-search/auth.example.json` ou utiliser les variables d'environnement indiquées dans l'extension.
+Puis :
+
+- Lancer Pi et se reconnecter à OpenAI via `/login`. Configurer OpenCode Go et les préférences des sous-agents d’après [le guide Windows](MULTI-AGENTS.md). Les identifiants et le `models.json` du PC source ne sont pas nécessaires.
+- Pi détecte généralement Git Bash. Si nécessaire, renseigner `shellPath` dans le `settings.json` **local** avec le chemin du nouveau PC.
+- Pour RTK, installer le binaire puis exécuter `rtk init -g --agent pi --hook-only` : RTK installe lui-même son extension. Redémarrer le terminal et psmux après un changement du `PATH`.
+- Les extensions externes non incluses sont à réinstaller séparément. Pour `web-search`, voir `extensions/web-search/auth.example.json` ; ne pas versionner le vrai `auth.json`.
+
+Ces fichiers sont copiés : pour appliquer une mise à jour, récupérer la branche `windows`, puis fusionner les fichiers voulus dans le dossier Pi sans écraser les préférences locales.

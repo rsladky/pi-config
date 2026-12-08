@@ -16,6 +16,15 @@ import { promisify } from "node:util";
 import { existsSync, readFileSync, rmSync, writeFileSync, mkdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import {
+  allocateManagedPane,
+  initializeManagedLayout,
+  releaseManagedPane,
+  type ManagedAllocationResult,
+  type ManagedLayoutResult,
+  type ManagedLayoutTarget,
+  type MuxRunner,
+} from "./managed-layout.ts";
 
 const execFileAsync = promisify(execFile);
 
@@ -52,6 +61,20 @@ export function isMuxAvailable(): boolean {
   return isTmuxAvailable();
 }
 
+let psmuxVerified = false;
+
+/** Managed layouts are supported only by the native Windows psmux server/alias. */
+export function isPsmuxAvailable(): boolean {
+  if (process.platform !== "win32" || !isTmuxAvailable() || !hasCommand("psmux")) return false;
+  if (psmuxVerified) return true;
+  try {
+    psmuxVerified = execFileSync("psmux", ["-V"], { encoding: "utf8" }).includes("psmux");
+    return psmuxVerified;
+  } catch {
+    return false;
+  }
+}
+
 export function muxSetupHint(): string {
   return "Start pi inside tmux (`tmux new -A -s pi 'pi'`).";
 }
@@ -62,6 +85,38 @@ function requireTmux(): void {
   }
 }
 
+const runPsmux: MuxRunner = (args) =>
+  execFileSync("psmux", [...args], { encoding: "utf8" }).trim();
+
+function managedRunner(run?: MuxRunner): MuxRunner {
+  if (run) return run;
+  if (!isPsmuxAvailable()) {
+    throw new Error("The managed layout requires psmux and its tmux alias on Windows; no legacy pane was opened.");
+  }
+  return runPsmux;
+}
+
+/**
+ * Resolve the explicit `session:window-index` target of the given pane. The
+ * managed layout never guesses: an unresolved window is an error, not a reason
+ * to fall back to a legacy split.
+ */
+export function resolveManagedWindow(
+  paneId = process.env.TMUX_PANE,
+  run?: MuxRunner,
+): string {
+  if (!paneId) {
+    throw new Error("The managed layout requires an explicit pane target; TMUX_PANE is not set and no legacy pane was opened.");
+  }
+  const window = managedRunner(run)([
+    "display-message", "-p", "-t", paneId, "#{session_name}:#{window_index}",
+  ]);
+  if (!/^[^:.\s]+:\d+$/.test(window)) {
+    throw new Error(`Unexpected psmux window target ${JSON.stringify(window)}; no legacy pane was opened.`);
+  }
+  return window;
+}
+
 // ── Shell helpers ──
 
 export function shellEscape(s: string): string {
@@ -69,6 +124,59 @@ export function shellEscape(s: string): string {
 }
 
 // ── Pane layout ──
+
+/**
+ * Explicit opt-in managed-psmux API, never called by the legacy surface path.
+ * An atomic local file lock per window/root serializes independent Pi processes
+ * through verification and rollback. No shell-startup delay belongs in this
+ * layer. The lock is host-local; stale recovery and its limits are documented
+ * in managed-layout.ts and its error messages.
+ */
+export function initializeManagedSurfaceLayout(
+  target: ManagedLayoutTarget,
+  run?: MuxRunner,
+): ManagedLayoutResult {
+  return initializeManagedLayout(target, managedRunner(run));
+}
+
+export function createManagedSurface(
+  target: ManagedLayoutTarget,
+  agent: string,
+  run?: MuxRunner,
+): ManagedAllocationResult {
+  return allocateManagedPane(target, agent, managedRunner(run));
+}
+
+export function closeManagedSurface(
+  target: ManagedLayoutTarget,
+  surface: string,
+  run?: MuxRunner,
+): ManagedLayoutResult {
+  return releaseManagedPane(target, surface, managedRunner(run));
+}
+
+export interface ManagedSurfaceContext {
+  target: ManagedLayoutTarget;
+  /** Test/embedding hook; production uses the explicitly detected psmux binary. */
+  run?: MuxRunner;
+}
+
+/** Single routing point: an opted-in context can never fall through to legacy. */
+export function createSubagentSurface(
+  name: string,
+  agent: string | undefined,
+  managed?: ManagedSurfaceContext,
+): string {
+  return managed
+    ? createManagedSurface(managed.target, agent ?? "", managed.run).paneId
+    : createSurface(name, agent);
+}
+
+/** Close through the same backend/target that created the pane. */
+export function closeSubagentSurface(surface: string, managed?: ManagedSurfaceContext): void {
+  if (managed) closeManagedSurface(managed.target, surface, managed.run);
+  else closeSurface(surface);
+}
 
 /** Preserve each worker's column: never select a window-wide tmux layout. */
 export function directionForSubagent(parentAgent?: string, childAgent?: string): "right" | "up" {
@@ -212,12 +320,12 @@ export function readScreen(surface: string, lines = 50): string {
 /**
  * Read the screen contents of a pane (async).
  */
-export async function readScreenAsync(surface: string, lines = 50): Promise<string> {
+export async function readScreenAsync(surface: string, lines = 50, signal?: AbortSignal): Promise<string> {
   requireTmux();
   const { stdout } = await execFileAsync(
     "tmux",
     ["capture-pane", "-p", "-t", surface, "-S", `-${Math.max(1, lines)}`],
-    { encoding: "utf8" },
+    { encoding: "utf8", signal },
   );
   return stdout;
 }
@@ -275,6 +383,8 @@ export async function pollForExit(
     interval: number;
     sessionFile?: string;
     sentinelFile?: string;
+    /** Managed runs audit direct/manual pane disappearance instead of polling forever. */
+    missingSurface?: "error";
     onTick?: (elapsed: number) => void;
   },
 ): Promise<PollResult> {
@@ -308,7 +418,7 @@ export async function pollForExit(
 
     // Slow path: read terminal screen for sentinel (crash detection)
     try {
-      const screen = await readScreenAsync(surface, 5);
+      const screen = await readScreenAsync(surface, 5, signal);
       const match = screen.match(/__SUBAGENT_DONE_(\d+)__/);
       if (match) {
         return { reason: "sentinel", exitCode: parseInt(match[1], 10) };
@@ -324,6 +434,13 @@ export async function pollForExit(
             return interpretExitSidecar(data);
           }
         } catch {}
+      }
+      if (options.missingSurface === "error") {
+        return {
+          reason: "error",
+          exitCode: 1,
+          errorMessage: `Subagent pane ${surface} disappeared before its completion sentinel; it may have closed itself or been closed manually.`,
+        };
       }
     }
 

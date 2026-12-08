@@ -40,25 +40,27 @@ export function formatPlanTable(
   };
   const line = (content: string) => `│ ${pad(content, total - 4)} │`;
   const result = [`╭${"─".repeat(total - 2)}╮`];
-  if (total < 62) {
-    result.push(line("TASK / STATE / DEPENDENCIES"), `├${"─".repeat(total - 2)}┤`);
+  if (total < 68) {
+    result.push(line("TASK / COMPLEXITY / STATE / DEPENDENCIES"), `├${"─".repeat(total - 2)}┤`);
     for (const row of rows) {
       const state = text.style?.(row.state, STATE_LABEL[row.state]) ?? STATE_LABEL[row.state];
       result.push(line(`${row.task.id} — ${row.task.title}`));
-      result.push(line(`${state}  ← ${row.dependencies}`));
+      result.push(line(`${row.task.complexity ?? "—"} · ${state}  ← ${row.dependencies}`));
     }
     if (hiddenCount > 0) result.push(line(`… +${hiddenCount} more · /plan status`));
   } else {
     const stateWidth = 14;
-    const taskWidth = Math.min(31, Math.max(18, Math.floor((total - 10 - stateWidth) * 0.48)));
-    const depsWidth = total - taskWidth - stateWidth - 10;
-    result.push(`│ ${pad("TASK", taskWidth)} │ ${pad("STATE", stateWidth)} │ ${pad("DEPENDENCIES", depsWidth)} │`);
-    result.push(`├${"─".repeat(taskWidth + 2)}┼${"─".repeat(stateWidth + 2)}┼${"─".repeat(depsWidth + 2)}┤`);
+    const complexityWidth = "COMPLEXITY".length;
+    const remaining = total - 13 - stateWidth - complexityWidth;
+    const taskWidth = Math.min(31, Math.floor(remaining * 0.55));
+    const depsWidth = remaining - taskWidth;
+    result.push(`│ ${pad("TASK", taskWidth)} │ ${pad("COMPLEXITY", complexityWidth)} │ ${pad("STATE", stateWidth)} │ ${pad("DEPENDENCIES", depsWidth)} │`);
+    result.push(`├${"─".repeat(taskWidth + 2)}┼${"─".repeat(complexityWidth + 2)}┼${"─".repeat(stateWidth + 2)}┼${"─".repeat(depsWidth + 2)}┤`);
     for (const row of rows) {
       const state = text.style?.(row.state, pad(STATE_LABEL[row.state], stateWidth)) ?? pad(STATE_LABEL[row.state], stateWidth);
-      result.push(`│ ${pad(`${row.task.id} — ${row.task.title}`, taskWidth)} │ ${state} │ ${pad(row.dependencies, depsWidth)} │`);
+      result.push(`│ ${pad(`${row.task.id} — ${row.task.title}`, taskWidth)} │ ${pad(row.task.complexity ?? "—", complexityWidth)} │ ${state} │ ${pad(row.dependencies, depsWidth)} │`);
     }
-    if (hiddenCount > 0) result.push(`│ ${pad(`… +${hiddenCount} more`, taskWidth)} │ ${pad("", stateWidth)} │ ${pad("/plan status", depsWidth)} │`);
+    if (hiddenCount > 0) result.push(`│ ${pad(`… +${hiddenCount} more`, taskWidth)} │ ${pad("", complexityWidth)} │ ${pad("", stateWidth)} │ ${pad("/plan status", depsWidth)} │`);
   }
   result.push(`╰${"─".repeat(total - 2)}╯`);
   return result;

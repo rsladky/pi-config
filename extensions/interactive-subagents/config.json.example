@@ -1,5 +1,19 @@
 {
   "status": {
     "enabled": true
+  },
+  "layout": {
+    "managed": false
+  },
+  "background": {
+    "scout": false,
+    "researcher": false,
+    "tester": false
+  },
+  "limits": {
+    "maxRootActive": 3,
+    "maxSubagentActive": 2,
+    "maxDepth": 2,
+    "workerTimeoutMinutes": 0
   }
 }

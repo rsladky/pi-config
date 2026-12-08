@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import { strict as assert } from "node:assert";
-import { readyTasks, validateTasks, amendTasks, prepare, integrate, cleanupIntegratedTask, git, assertClean, retryRun, respawnRun, workerName, type Task, type TaskRun } from "./workflow.ts";
+import { readyTasks, validateTasks, amendTasks, prepare, integrate, cleanupIntegratedTask, git, assertClean, retryRun, respawnRun, workerName, taskRole, freezeTaskRoles, requireRoleInfo, allowGlobalFastCoder, fallbackRole, fallbackRun, regionError, REGION_ERROR, type Task, type TaskRun } from "./workflow.ts";
 import { mkdtempSync, writeFileSync, rmSync, mkdirSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -126,8 +126,8 @@ test("smoke: two parallel workers, dependent wave, approved plan preserved", () 
     assert.deepEqual(readyTasks(specs, runs).map((t) => t.id), ["integration"]);
     const integration = prepare(root, "feature-smoke", specs[2], planPath);
     assert.equal(integration.base, git(root, "rev-parse", "HEAD"));
-    assert.equal(readFileSync(join(integration.worktree!, "backend.txt"), "utf8"), "backend.txt\n");
-    assert.equal(readFileSync(join(integration.worktree!, "frontend.txt"), "utf8"), "frontend.txt\n");
+    assert.equal(readFileSync(join(integration.worktree!, "backend.txt"), "utf8").replaceAll("\r\n", "\n"), "backend.txt\n");
+    assert.equal(readFileSync(join(integration.worktree!, "frontend.txt"), "utf8").replaceAll("\r\n", "\n"), "frontend.txt\n");
     writeFileSync(join(integration.worktree!, "combined.txt"), "both\n");
     git(integration.worktree!, "add", "combined.txt"); git(integration.worktree!, "commit", "-m", "integration");
     runs.integration = { ...integration, status: "integrated", commit: integrate(root, integration, specs[2], planPath) };
@@ -232,9 +232,91 @@ test("conflict: cherry-pick abort leaves main branch unchanged", () => {
     const mainHead = git(root, "rev-parse", "HEAD");
     assert.throws(() => integrate(root, run, spec, planPath), /conflict/i);
     assert.equal(git(root, "rev-parse", "HEAD"), mainHead);
-    assert.equal(readFileSync(join(root, "shared.txt"), "utf8"), "main\n");
+    assert.equal(readFileSync(join(root, "shared.txt"), "utf8").replaceAll("\r\n", "\n"), "main\n");
     assert.equal(git(root, "status", "--porcelain"), "");
     assert.equal(git(root, "rev-parse", "--verify", `refs/heads/${run.branch}`), git(run.worktree!, "rev-parse", "HEAD"));
     git(root, "worktree", "remove", run.worktree!);
+  } finally { rmSync(parent, { recursive: true, force: true }); }
+});
+
+test("role decision region: type and complexity decide the agent; the DeepSeek opt-out uses each role's approved fallback", () => {
+  const impl = (complexity?: string): Task => ({ ...task("x"), type: "implementation", complexity, reason: "r" });
+  assert.equal(taskRole(impl("simple")), "fast-coder");
+  assert.equal(taskRole(impl("simple"), false), "worker"); // fast-coder is DeepSeek: the approved fallback takes over.
+  assert.equal(taskRole(impl("standard")), "coder");
+  assert.equal(taskRole(impl("standard"), false), "worker"); // coder is DeepSeek too.
+  assert.equal(taskRole(impl("complex")), "complex-coder");
+  assert.equal(taskRole(impl("complex"), false), "complex-coder-regional");
+  assert.equal(taskRole({ ...task("d"), type: "diagnostic", reason: "r" }), "debugger");
+  assert.equal(taskRole({ ...task("t"), type: "test", reason: "r" }), "tester");
+  assert.equal(taskRole({ ...task("e"), type: "exploration", reason: "r" }), "scout");
+  assert.equal(taskRole({ ...task("r"), type: "research", reason: "r" }), "researcher");
+  assert.equal(taskRole({ ...task("r"), type: "research", reason: "r" }, false), "researcher-regional");
+  assert.equal(taskRole(task("legacy")), "worker"); // Approved plans without task types keep the worker alias and loadout.
+  assert.equal(fallbackRole("fast-coder"), "worker");
+  assert.equal(fallbackRole("coder"), "worker");
+  assert.equal(fallbackRole("researcher"), "researcher-regional");
+  assert.equal(fallbackRole("complex-coder"), "complex-coder-regional");
+  assert.equal(fallbackRole("complex-coder-regional"), undefined);
+  assert.equal(fallbackRole("worker"), undefined);
+  const excluded = freezeTaskRoles([impl("simple")], false)[0];
+  assert.equal(excluded.role, "worker");
+  assert.match(excluded.roleNote!, /fast-coder \(DeepSeek\) exclu/); // Replacement reason, distinct from the complexity reason.
+  assert.equal(freezeTaskRoles([impl("simple")], true)[0].roleNote, undefined);
+  assert.deepEqual(freezeTaskRoles([{ ...task("r"), type: "research", reason: "r", files: [], allowNoChanges: true }], false).map((t) => t.role), ["researcher-regional"]);
+});
+
+test("region error is matched exactly and the first fallback retry keeps the worktree, files and one attempt", () => {
+  assert.equal(regionError(`provider failed: ${REGION_ERROR}\n`), true);
+  assert.equal(regionError("This OpenCode Go model is hosted outside Europe and the United States."), false); // Incomplete text is another error.
+  assert.equal(regionError("Rate limit exceeded"), false);
+  assert.equal(regionError(undefined), false);
+  const parent = mkdtempSync(join(tmpdir(), "pi-plan-fallback-"));
+  try {
+    const failed: TaskRun = { status: "failed", spawned: true, worktree: parent, branch: "b", base: "c", error: REGION_ERROR };
+    const next = fallbackRun(failed, "worker");
+    assert.equal(next.status, "prepared"); // A blocked session is never resumed.
+    assert.equal(next.spawned, false);
+    assert.equal(next.role, "worker");
+    assert.equal(next.fallbackUsed, true);
+    assert.equal(next.worktree, parent);
+    assert.equal(next.branch, "b");
+    assert.equal(next.base, "c");
+    assert.equal(workerName("plan", "contract", next), "plan-contract-retry-1"); // New attempt, same worktree.
+    assert.throws(() => fallbackRun({ ...next, status: "failed" }, "worker"), /already used/); // No ping-pong.
+    assert.throws(() => fallbackRun({ ...failed, status: "integrated" }, "worker"), /retain its worktree/);
+    assert.throws(() => fallbackRun({ ...failed, worktree: join(parent, "missing") }, "worker"), /retain its worktree/);
+    assert.throws(() => fallbackRun(failed, undefined), /No approved fallback/);
+  } finally { rmSync(parent, { recursive: true, force: true }); }
+});
+
+test("validateTasks enforces the per-type role rules", () => {
+  assert.throws(() => validateTasks([{ ...task("a"), type: "exploration", complexity: "simple", reason: "r" }]), /own no files/);
+  assert.throws(() => validateTasks([{ ...task("r"), type: "research", complexity: "simple", reason: "r", files: [] }]), /allowNoChanges/);
+  assert.throws(() => validateTasks([{ ...task("i"), type: "implementation", reason: "r" }]), /complexity/);
+  assert.throws(() => validateTasks([{ ...task("d"), type: "diagnostic", reason: "r" }]), /every new task needs a complexity/);
+  assert.doesNotThrow(() => validateTasks([{ ...task("d"), type: "diagnostic", complexity: "standard", reason: "r" }])); // Only implementation routes on complexity; support tasks keep it as metadata.
+  assert.throws(() => validateTasks([{ ...task("t"), type: "test", complexity: "simple", reason: "r", files: [], allowNoChanges: true }]), /approved test files/);
+  assert.throws(() => validateTasks([{ ...task("i"), type: "implementation", complexity: "simple" }]), /reason/);
+  assert.throws(() => requireRoleInfo([task("legacy")]), /declare a task type/);
+  assert.throws(() => requireRoleInfo([{ ...task("d"), type: "diagnostic", reason: "r" }]), /declare a complexity/);
+  assert.doesNotThrow(() => validateTasks([{ ...task("i"), type: "implementation", complexity: "simple", reason: "r" }]));
+  assert.doesNotThrow(() => validateTasks([{ ...task("e"), type: "exploration", complexity: "simple", reason: "r", files: [], allowNoChanges: true }]));
+});
+
+test("allowGlobalFastCoder is fail-safe: only a missing file defaults to allowed", () => {
+  const parent = mkdtempSync(join(tmpdir(), "pi-plan-fast-"));
+  const config = join(parent, ".pi", "project-plan.json");
+  try {
+    assert.equal(allowGlobalFastCoder(parent), true); // ENOENT only.
+    mkdirSync(join(parent, ".pi"), { recursive: true });
+    writeFileSync(config, "not json");
+    assert.throws(() => allowGlobalFastCoder(parent), /Malformed JSON.*refusing fast-coder/);
+    writeFileSync(config, JSON.stringify({}));
+    assert.equal(allowGlobalFastCoder(parent), true); // Absent key stays compatible.
+    writeFileSync(config, JSON.stringify({ allowGlobalFastCoder: "no" }));
+    assert.throws(() => allowGlobalFastCoder(parent), /must be a boolean/);
+    writeFileSync(config, JSON.stringify({ allowGlobalFastCoder: false }));
+    assert.equal(allowGlobalFastCoder(parent), false);
   } finally { rmSync(parent, { recursive: true, force: true }); }
 });

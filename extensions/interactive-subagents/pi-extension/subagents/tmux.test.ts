@@ -1,7 +1,16 @@
 import { strict as assert } from "node:assert";
 import { test } from "node:test";
-import { execFileSync } from "node:child_process";
-import { directionForSubagent, splitWindowArgs, createSurfaceSplit, isTmuxAvailable } from "./tmux.ts";
+import { execFileSync, spawnSync } from "node:child_process";
+import {
+  closeManagedSurface,
+  createManagedSurface,
+  createSurfaceSplit,
+  directionForSubagent,
+  initializeManagedSurfaceLayout,
+  isTmuxAvailable,
+  resolveManagedWindow,
+  splitWindowArgs,
+} from "./tmux.ts";
 
 test("only scouts and researchers launched by a worker split above it", () => {
   for (const agent of ["scout", "researcher"]) {
@@ -31,6 +40,55 @@ test("explicit splits keep focus and retain supported directions", () => {
     "split-window", "-d", "-v", "-t", "%1", "-P", "-F", "#{pane_id}",
   ]);
   assert.equal(splitWindowArgs("up", "%1").includes("select-layout"), false);
+});
+
+const psmuxAvailable = (() => {
+  try {
+    return spawnSync("psmux", ["-V"], { stdio: "ignore" }).status === 0;
+  } catch {
+    return false;
+  }
+})();
+
+test("opt-in tmux surface API runs a real isolated managed-layout cycle", { skip: !psmuxAvailable }, () => {
+  const unique = `${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+  const session = `pi-managed-surface-${unique}`;
+  const socket = `pi-managed-surface-${unique}`;
+  const mux = (args: readonly string[]) => execFileSync("psmux", ["-L", socket, ...args], { encoding: "utf8" }).trim();
+  mux(["new-session", "-d", "-s", session, "-x", "120", "-y", "40"]);
+  try {
+    const rootPaneId = mux(["list-panes", "-t", session, "-F", "#{pane_id}"]);
+    const window = mux(["display-message", "-p", "-t", rootPaneId, "#{session_name}:#{window_index}"]);
+    const target = { window, owner: `surface-owner-${unique}`, rootPaneId };
+    const empty = initializeManagedSurfaceLayout(target, mux);
+    assert.deepEqual(empty.panes.map((pane) => pane.role), ["root"]);
+    assert.equal(empty.panes[0].width, 120);
+    const visible = createManagedSurface(target, "coder", mux);
+    assert.equal(visible.panes.find((pane) => pane.paneId === visible.paneId)?.agent, "coder");
+    assert.equal(visible.activePaneId, rootPaneId);
+    assert.equal(visible.panes[0].width, 59, "the first visible worker splits the root in half");
+    const closed = closeManagedSurface(target, visible.paneId, mux);
+    assert.deepEqual(closed.panes.map((pane) => pane.role), ["root"]);
+    assert.equal(closed.panes[0].width, 120, "the idle root owns the full width again");
+    assert.equal(closed.activePaneId, rootPaneId);
+  } finally {
+    spawnSync("psmux", ["-L", socket, "kill-session", "-t", session], { stdio: "ignore" });
+  }
+});
+
+test("managed window resolution targets the requested pane's window", { skip: !psmuxAvailable }, () => {
+  const unique = `${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+  const session = `pi-managed-window-${unique}`;
+  const socket = `pi-managed-window-${unique}`;
+  const mux = (args: readonly string[]) => execFileSync("psmux", ["-L", socket, ...args], { encoding: "utf8" }).trim();
+  mux(["new-session", "-d", "-s", session, "-x", "120", "-y", "40"]);
+  try {
+    const rootPaneId = mux(["list-panes", "-t", session, "-F", "#{pane_id}"]);
+    assert.equal(resolveManagedWindow(rootPaneId, mux), `${session}:0`);
+    assert.throws(() => resolveManagedWindow("", mux), /requires an explicit pane target/);
+  } finally {
+    spawnSync("psmux", ["-L", socket, "kill-session", "-t", session], { stdio: "ignore" });
+  }
 });
 
 test("an up split actually appears above the parent (including on psmux)", { skip: !isTmuxAvailable() }, () => {

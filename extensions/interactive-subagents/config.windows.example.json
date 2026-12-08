@@ -1,0 +1,13 @@
+{
+  "status": {
+    "enabled": true
+  },
+  "layout": {
+    "managed": true
+  },
+  "background": {
+    "scout": true,
+    "researcher": true,
+    "tester": true
+  }
+}

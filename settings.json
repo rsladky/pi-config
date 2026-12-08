@@ -1,8 +1,10 @@
 {
-  "shellPath": "C:\\Users\\Robin SLADKY\\scoop\\apps\\git\\current\\bin\\bash.exe",
-  "lastChangelogVersion": "1.7.0",
   "defaultProvider": "openai",
-  "defaultModel": "gpt-6-sol",
+  "defaultModel": "gpt-6.2-sol",
+  "defaultThinkingLevel": "medium",
+  "modelThinkingLevels": {
+    "openai/gpt-6.2-astra": "high"
+  },
   "hideThinkingBlock": false,
   "theme": "dark"
 }

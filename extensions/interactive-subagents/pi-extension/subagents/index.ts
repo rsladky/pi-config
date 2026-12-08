@@ -5,6 +5,7 @@ import type { Static } from "typebox/type";
 import { Box, Text, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import { dirname, join, resolve } from "node:path";
 import { resolveSubagentCwd } from "./paths.ts";
+import { resolveAlwaysOnExtensions } from "./always-on-extensions.ts";
 import { fileURLToPath } from "node:url";
 import {
   readdirSync,
@@ -19,14 +20,25 @@ import { homedir } from "node:os";
 import {
   isMuxAvailable,
   muxSetupHint,
-  createSurface,
   sendCommand,
   sendLongCommand,
   pollForExit,
-  closeSurface,
+  closeSubagentSurface,
+  createSubagentSurface,
+  initializeManagedSurfaceLayout,
+  isPsmuxAvailable,
+  resolveManagedWindow,
   shellEscape,
   readScreen,
+  type ManagedSurfaceContext,
 } from "./tmux.ts";
+import {
+  VISIBLE_SUBAGENTS,
+  loadManagedLayoutConfig,
+  managedLayoutEnvironment,
+  managedTargetFromEnvironment,
+  type ManagedLayoutTarget,
+} from "./managed-layout.ts";
 
 import {
   countSessionEntryLines,
@@ -62,6 +74,19 @@ import {
   type ActivityReadResult,
   type SubagentActivityState,
 } from "./activity.ts";
+import {
+  DelegationSlots,
+  NameReservations,
+  currentDelegationDepth,
+  loadBackgroundConfig,
+  loadDelegationLimits,
+} from "./limits.ts";
+import { RunLifecycle, cancelRunByName, resolveExitOutcome, type CancellableRun } from "./lifecycle.ts";
+import { PiRpcChild, type PiRpcChildOptions, type RpcRecord } from "./rpc-surface.ts";
+import {
+  assertRpcRoleContract,
+  shouldUseRpcBackend as roleShouldUseRpcBackend,
+} from "./rpc-roles.ts";
 
 /** Absolute path to `pi-extension/subagents`. https://github.com/nodejs/node/issues/37845 */
 const SUBAGENTS_DIR = dirname(fileURLToPath(import.meta.url));
@@ -161,6 +186,7 @@ const SPAWNING_TOOLS = [
   "subagent",
   "subagent_message",
   "subagents_list",
+  "subagent_cancel",
 ] as const;
 
 /** Built-in tools pi provides natively — no extension needs to be loaded. */
@@ -525,6 +551,111 @@ function getArtifactDir(sessionDir: string, sessionId: string): string {
 
 const statusConfig = loadStatusConfig();
 
+// Delegation limits also carry the per-worker total timeout. Loaded once at
+// module level: fresh spawns and resumes share the same wall-clock limit.
+const delegationLimitsConfig = loadDelegationLimits();
+const backgroundConfig = loadBackgroundConfig();
+/** Total per-worker limit in minutes (waiting included); 0 disables it. */
+const WORKER_TIMEOUT_MINUTES = delegationLimitsConfig.workerTimeoutMinutes;
+const WORKER_TIMEOUT_MS = WORKER_TIMEOUT_MINUTES > 0 ? WORKER_TIMEOUT_MINUTES * 60_000 : 0;
+
+// ── Managed psmux layout (opt-in) ──
+// `layout.managed: false` (the default) leaves every pane path exactly as it
+// was. When opted in, a pane is allocated in the validated managed layout or
+// refused: there is no fallback to a legacy split. The root target is
+// propagated to nested managers so children join the same window and owner.
+
+const managedLayoutConfig = loadManagedLayoutConfig();
+
+interface ManagedLayoutRuntime {
+  /** While true, every pane path is either managed or refused. */
+  active: boolean;
+  context?: ManagedSurfaceContext;
+  /** Initialization or conflict refusal; pane paths surface it instead of falling back. */
+  refusal?: string;
+}
+
+const LEGACY_LAYOUT: ManagedLayoutRuntime = { active: false };
+let managedLayoutRuntime: ManagedLayoutRuntime = LEGACY_LAYOUT;
+
+function errorText(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+/**
+ * Resolve this process's managed context once per session. The root keeps the
+ * whole window while no visible worker exists; a nested manager inherits the
+ * same target through the environment and never re-initializes the window.
+ */
+function resolveManagedLayoutRuntime(sessionId: string): ManagedLayoutRuntime {
+  try {
+    const inherited = managedTargetFromEnvironment();
+    if (inherited) return { active: true, context: { target: inherited } };
+    if (!managedLayoutConfig.managed) return LEGACY_LAYOUT;
+    if (!isPsmuxAvailable()) {
+      return {
+        active: true,
+        refusal:
+          "the managed layout requires the native Windows psmux server and its tmux alias; no legacy pane was opened",
+      };
+    }
+    const rootPaneId = process.env.TMUX_PANE;
+    if (!rootPaneId) {
+      return {
+        active: true,
+        refusal: "TMUX_PANE is not set, so the managed window is unknown; no legacy pane was opened",
+      };
+    }
+    const target: ManagedLayoutTarget = {
+      window: resolveManagedWindow(rootPaneId),
+      owner: `pi-${sessionId.replace(/\s+/g, "-")}`,
+      rootPaneId,
+    };
+    initializeManagedSurfaceLayout(target);
+    return { active: true, context: { target } };
+  } catch (error) {
+    return { active: true, refusal: errorText(error) };
+  }
+}
+
+/**
+ * Refusal for a pane path in managed mode; undefined means the pane may be
+ * allocated. Only visible agents get a pane, and only through the managed
+ * allocator: support roles must stay pane-free through their RPC backend.
+ */
+function managedPaneRefusal(agent: string | undefined): string | undefined {
+  if (!managedLayoutRuntime.active) return undefined;
+  if (managedLayoutRuntime.refusal) {
+    return `Managed layout is active but unusable: ${managedLayoutRuntime.refusal}`;
+  }
+  if (agent && VISIBLE_SUBAGENTS.has(agent)) return undefined;
+  const who = agent ? `agent "${agent}"` : "an unnamed agent";
+  return (
+    `Managed layout is active: ${who} cannot have a pane (visible agents: ` +
+    `${[...VISIBLE_SUBAGENTS].join(", ")}). Support roles must use their pane-free RPC ` +
+    `backend (background.scout/researcher/tester in config.json). No legacy pane was opened.`
+  );
+}
+
+/**
+ * Close through the backend and target that opened the pane; never falls back.
+ * Managed failures are reported, while the legacy close stays best-effort and
+ * silent exactly as before (opt-out is unchanged).
+ */
+function closeSubagentPane(surface: string, managed?: ManagedSurfaceContext): string | undefined {
+  try {
+    closeSubagentSurface(surface, managed);
+    return undefined;
+  } catch (error) {
+    return managed ? errorText(error) : undefined;
+  }
+}
+
+/** Close the run's own pane through its recorded backend. */
+function closeRunningPane(running: RunningSubagent): string | undefined {
+  return running.surface ? closeSubagentPane(running.surface, running.managedLayout) : undefined;
+}
+
 function formatWidgetRightLabel(snapshot: StatusSnapshot): string {
   if (snapshot.kind === "starting") return " starting… ";
   if (snapshot.kind === "running") return ` running ${snapshot.elapsedText} `;
@@ -547,13 +678,41 @@ function formatWidgetRightLabel(snapshot: StatusSnapshot): string {
 function resolveResultPresentation(
   result: Pick<
     SubagentResult,
-    "exitCode" | "elapsed" | "summary" | "sessionFile" | "sessionId" | "errorMessage"
+    "exitCode" | "elapsed" | "summary" | "sessionFile" | "sessionId" | "errorMessage" | "status" | "backend"
   >,
   name: string,
 ): string {
   // Name is the persistent handle: the same name steers a running subagent or
   // resumes a finished one, so follow-ups always reference it.
   const sessionRef = `\n\nFollow up with subagent_message({ name: "${name}", message: "…" })`;
+
+  if (result.backend === "rpc" && (result.status === "timeout" || result.status === "cancelled")) {
+    const outcome = result.status === "timeout"
+      ? `timed out after ${formatElapsed(result.elapsed)} — the per-worker limit is ${WORKER_TIMEOUT_MINUTES}m`
+      : `was cancelled after ${formatElapsed(result.elapsed)}`;
+    return `Sub-agent "${name}" ${outcome}. Its RPC process was stopped; the session file is preserved and can be resumed in the same RPC backend with subagent_message.${sessionRef}`;
+  }
+
+  if (result.status === "timeout") {
+    return (
+      `Sub-agent "${name}" timed out after ${formatElapsed(result.elapsed)} — the per-worker ` +
+      `limit is ${WORKER_TIMEOUT_MINUTES}m (limits.workerTimeoutMinutes in the extension ` +
+      `config), waiting time included. Closing its pane was requested (a no-op if it is ` +
+      `already gone); the session file is preserved, so you can resume it with a follow-up ` +
+      `instruction. Any sub-agents it had spawned were NOT cancelled and cannot be cancelled ` +
+      `from here — they are tracked only by that subagent's own session. A pane close ` +
+      `terminates its process tree on a best-effort basis only (notably under Windows).${sessionRef}`
+    );
+  }
+
+  if (result.status === "cancelled") {
+    return (
+      `Sub-agent "${name}" was cancelled after ${formatElapsed(result.elapsed)}. Closing its ` +
+      `pane was requested (a no-op if it is already gone); the session file is preserved and ` +
+      `can be resumed with subagent_message. Any sub-agents it had spawned keep running — ` +
+      `they are not in your running map and cannot be cancelled from here.${sessionRef}`
+    );
+  }
 
   if (result.errorMessage) {
     // Auto-retry exhausted or other agent-loop error. The subagent did not
@@ -574,11 +733,19 @@ function resolveResultPresentation(
     : `Sub-agent "${name}" completed (${formatElapsed(result.elapsed)}).\n\n${result.summary}${sessionRef}`;
 }
 
+/** Append the managed cleanup refusal instead of hiding it as a success. */
+function withCleanupNote(presentation: string, cleanupError?: string): string {
+  return cleanupError
+    ? `${presentation}\n\nManaged layout cleanup failed: ${cleanupError}`
+    : presentation;
+}
+
 /**
  * Result from running a single subagent.
  */
 interface SubagentResult {
   name: string;
+  backend?: "rpc";
   task: string;
   summary: string;
   sessionFile?: string;
@@ -592,6 +759,10 @@ interface SubagentResult {
   errorMessage?: string;
   /** Aggregate usage/model/tool stats parsed from the completed session file. */
   stats?: SessionStats;
+  /** How the run ended, when it was not a plain completion. */
+  status?: "timeout" | "cancelled";
+  /** Managed close/reconcile conflict; never triggers a legacy close fallback. */
+  cleanupError?: string;
 }
 
 /**
@@ -602,7 +773,12 @@ interface RunningSubagent {
   name: string;
   task: string;
   agent?: string;
-  surface: string;
+  surface?: string;
+  /** Explicit root target reused by every managed cleanup path. */
+  managedLayout?: ManagedSurfaceContext;
+  /** Pane-free RPC process and the fresh prompt for this run. */
+  rpc?: PiRpcChild;
+  rpcPrompt?: string;
   startTime: number;
   sessionFile: string;
   launchScriptFile?: string;
@@ -614,6 +790,8 @@ interface RunningSubagent {
     error?: string;
   };
   abortController?: AbortController;
+  /** Total-timeout/cancel race state for this run (see lifecycle.ts). */
+  lifecycle?: RunLifecycle;
   cli?: string;
   sentinelFile?: string;
   statusState: SubagentStatusState;
@@ -628,6 +806,24 @@ interface RunningSubagent {
 
 /** All currently running subagents, keyed by id. */
 const runningSubagents = new Map<string, RunningSubagent>();
+
+// Delegation ceilings (config.json `limits`; defaults 3 active at the root, 2
+// active per authorized sub-agent, depth 2 beyond the root). One shared guard
+// covers every path that opens a new pane — the `subagent` tool call, the
+// /subagent command pre-check, and resuming a finished subagent. Steering a
+// pane that is already active never goes through it. Slots are reserved
+// synchronously (before any await or tmux split) so simultaneous spawns cannot
+// oversubscribe, and released when the child registers in runningSubagents or
+// its launch fails.
+const delegationSlots = new DelegationSlots({
+  limits: delegationLimitsConfig,
+  getRunningCount: () => runningSubagents.size,
+  getDepth: () => currentDelegationDepth(),
+});
+
+/** Names with a resume currently in flight (held from the resume guard until
+ * the run transfers into runningSubagents, released in the resume finally). */
+const resumeNameReservations = new NameReservations();
 
 // When this extension is loaded inside a subagent that itself spawns children
 // (e.g. a worker delegating to scout/researcher), `subagent-done.ts` runs in the
@@ -744,31 +940,48 @@ function renderSubagentWidgetLines(agents: RunningSubagent[], width: number): st
   return lines;
 }
 
+function stopWidgetRefresh() {
+  if (!widgetInterval) return;
+  clearInterval(widgetInterval);
+  widgetInterval = null;
+  (globalThis as any)[WIDGET_INTERVAL_KEY] = null;
+}
+
+/**
+ * Refresh the subagent widget from the latest session context. The captured
+ * ctx is invalidated by `/reload` and session replacement, so a tick that
+ * lands in that window must drop the context instead of crashing the session.
+ */
 function updateWidget() {
-  if (!latestCtx?.hasUI) return;
+  const ctx = latestCtx;
+  if (!ctx) return;
+  try {
+    if (!ctx.hasUI) return;
 
-  if (runningSubagents.size === 0) {
-    latestCtx.ui.setWidget("subagent-status", undefined);
-    if (widgetInterval) {
-      clearInterval(widgetInterval);
-      widgetInterval = null;
-      (globalThis as any)[WIDGET_INTERVAL_KEY] = null;
+    if (runningSubagents.size === 0) {
+      ctx.ui.setWidget("subagent-status", undefined);
+      stopWidgetRefresh();
+      return;
     }
-    return;
-  }
 
-  latestCtx.ui.setWidget(
-    "subagent-status",
-    (_tui: any, _theme: any) => {
-      return {
-        invalidate() {},
-        render(width: number) {
-          return renderSubagentWidgetLines(Array.from(runningSubagents.values()), width);
-        },
-      };
-    },
-    { placement: "aboveEditor" },
-  );
+    ctx.ui.setWidget(
+      "subagent-status",
+      (_tui: any, _theme: any) => {
+        return {
+          invalidate() {},
+          render(width: number) {
+            return renderSubagentWidgetLines(Array.from(runningSubagents.values()), width);
+          },
+        };
+      },
+      { placement: "aboveEditor" },
+    );
+  } catch {
+    // Stale ctx after /reload: forget it and stop refreshing. The reload's own
+    // session_start installs a fresh context.
+    latestCtx = null;
+    stopWidgetRefresh();
+  }
 }
 
 /**
@@ -795,7 +1008,7 @@ const SUBAGENT_CONTROL_TOOLS = ["ask_question"] as const;
  */
 function buildSubagentToolAllowlist(
   effectiveTools?: string,
-  opts?: { grantSpawning?: boolean },
+  opts?: { grantSpawning?: boolean; includeControlTools?: boolean },
 ): string | null {
   const requested = (effectiveTools ?? "")
     .split(",")
@@ -812,8 +1025,8 @@ function buildSubagentToolAllowlist(
   if (grantSpawning) {
     for (const tool of SPAWNING_TOOLS) allow.add(tool);
   }
-  for (const tool of SUBAGENT_CONTROL_TOOLS) {
-    allow.add(tool);
+  if (opts?.includeControlTools !== false) {
+    for (const tool of SUBAGENT_CONTROL_TOOLS) allow.add(tool);
   }
 
   return [...allow].join(",");
@@ -822,7 +1035,8 @@ function buildSubagentToolAllowlist(
 /**
  * Apply a loadout snapshot's sandbox to a pi command's `parts` array: model,
  * identity (system prompt), and the default-deny tool/extension restriction
- * (`--no-extensions` + `--tools` + one `-e` per tool-backing extension).
+ * (`--no-extensions` + `--tools` + one `-e` per tool-backing extension + the
+ * always-on extensions, see `always-on-extensions.ts`).
  *
  * This is the single source of truth for reconstructing a subagent's sandbox,
  * used both by the initial `launchSubagent` and by the `subagent_message`
@@ -830,14 +1044,13 @@ function buildSubagentToolAllowlist(
  * PI_SUBAGENT_ALLOWED / PI_CODING_AGENT_DIR) and cwd are the caller's
  * responsibility since they differ slightly between launch and resume.
  */
-function applySandboxToParts(
-  parts: string[],
+function buildSandboxArgs(
   loadout: SubagentLoadout,
   opts: { artifactDir: string; name: string },
-): void {
+): string[] {
+  const args: string[] = [];
   if (loadout.model) {
-    const model = loadout.thinking ? `${loadout.model}:${loadout.thinking}` : loadout.model;
-    parts.push("--model", shellEscape(model));
+    args.push("--model", loadout.thinking ? `${loadout.model}:${loadout.thinking}` : loadout.model);
   }
 
   if (loadout.identity) {
@@ -852,25 +1065,39 @@ function applySandboxToParts(
     const spPath = join(opts.artifactDir, `context/${spSafeName || "subagent"}-sysprompt-${spTimestamp}.md`);
     mkdirSync(dirname(spPath), { recursive: true });
     writeFileSync(spPath, loadout.identity, "utf8");
-    parts.push(flag, shellEscape(spPath));
+    args.push(flag, spPath);
   }
 
-  // Default-deny: disable global extension discovery and re-enable only the
-  // extensions backing the whitelisted tools. A null allowlist means the spawn
-  // was intentionally unrestricted (e.g. a fork clone) and is replayed as-is.
+  // Default-deny: only tool-backing extensions explicitly named by the loadout.
   if (loadout.toolAllowlist) {
-    parts.push("--no-extensions");
-    parts.push("--tools", shellEscape(loadout.toolAllowlist));
-
+    args.push("--no-extensions", "--tools", loadout.toolAllowlist);
     const extPaths = new Set<string>();
     for (const tool of loadout.toolAllowlist.split(",")) {
       const extPath = getToolExtensionPath(tool);
       if (extPath && existsSync(extPath)) extPaths.add(extPath);
     }
-    for (const extPath of extPaths) {
-      parts.push("-e", shellEscape(extPath));
+    // Always-on extensions (e.g. the RTK bash compactor) are re-enabled here
+    // because `--no-extensions` would hide them from every child. The Set makes
+    // a duplicate impossible; this branch is the only place `--no-extensions`
+    // is emitted, so an unrestricted child (global discovery) never gets them
+    // a second time.
+    for (const extPath of resolveAlwaysOnExtensions([
+      loadout.agentDir,
+      getAgentConfigDir(),
+    ])) {
+      extPaths.add(extPath);
     }
+    for (const extPath of extPaths) args.push("-e", extPath);
   }
+  return args;
+}
+
+function applySandboxToParts(
+  parts: string[],
+  loadout: SubagentLoadout,
+  opts: { artifactDir: string; name: string },
+): void {
+  for (const arg of buildSandboxArgs(loadout, opts)) parts.push(shellEscape(arg));
 }
 
 function buildPiPromptArgs(params: {
@@ -902,7 +1129,7 @@ function activityLabel(activity: SubagentActivityState): string | undefined {
 }
 
 function observeRunningSubagent(running: RunningSubagent, observedAt = Date.now()) {
-  if (running.cli === "claude") return;
+  if (running.cli === "claude" || running.rpc) return;
 
   const activityFile = running.activityFile;
   const read: ActivityReadResult = activityFile
@@ -1056,6 +1283,26 @@ function handleSubagentSteer(
   };
 }
 
+async function handleRpcSubagentSteer(running: RunningSubagent, message: string) {
+  const trimmed = message.trim();
+  if (!trimmed) {
+    const error = "`message` is required to steer a running subagent.";
+    return { content: [{ type: "text" as const, text: error }], details: { error } };
+  }
+  try {
+    await running.rpc!.steer(trimmed);
+  } catch (error: any) {
+    const text = `Failed to deliver message to RPC subagent "${running.name}": ${error?.message ?? String(error)}`;
+    return { content: [{ type: "text" as const, text }], details: { error: text } };
+  }
+  running.statusState = forceStatusAfterInterrupt(running.statusState, Date.now());
+  updateWidget();
+  return {
+    content: [{ type: "text" as const, text: `Message delivered to running RPC subagent "${running.name}". Its single result still arrives automatically.` }],
+    details: { id: running.id, name: running.name, status: "steered" },
+  };
+}
+
 function startStatusRefresh(pi: ExtensionAPI) {
   if (!statusConfig.enabled || statusInterval) return;
 
@@ -1117,6 +1364,107 @@ function resolveResumeLaunchBehavior(): { autoExit: boolean; interactive: boolea
   return { autoExit: true, interactive: false };
 }
 
+function shouldUseRpcBackend(
+  agent: string | null | undefined,
+  config = backgroundConfig,
+): boolean {
+  return roleShouldUseRpcBackend(agent, config);
+}
+
+type RpcChildFactory = (options: PiRpcChildOptions) => PiRpcChild;
+
+function observeRpcRecord(
+  running: RunningSubagent | undefined,
+  state: SubagentStatusState,
+  record: RpcRecord,
+  sequence: number,
+): SubagentStatusState {
+  let phase: "active" | "waiting" | null = null;
+  let activeScope: string | undefined;
+  let activityLabel: string | undefined;
+  if (record.type === "agent_start") [phase, activeScope] = ["active", "agent"];
+  else if (record.type === "turn_start") [phase, activeScope] = ["active", "turn"];
+  else if (record.type === "message_update") [phase, activeScope] = ["active", "streaming"];
+  else if (record.type === "tool_execution_start" || record.type === "tool_execution_update") {
+    phase = "active";
+    activeScope = "tool";
+    activityLabel = typeof record.toolName === "string" ? record.toolName : "tool";
+  } else if (record.type === "tool_execution_end") [phase, activeScope] = ["active", "turn"];
+  else if (record.type === "agent_settled" || record.type === "extension_ui_request") phase = "waiting";
+  if (!phase) return state;
+
+  const now = Date.now();
+  const next = observeStatus(state, {
+    snapshot: "present",
+    updatedAt: now,
+    sequence,
+    phase,
+    active: phase === "active",
+    activeScope,
+    activityLabel,
+    latestEvent: record.type,
+  }, now);
+  if (running) running.statusState = next;
+  return next;
+}
+
+/** Start one native-argv RPC process. The session path is shared by spawn and resume. */
+function createRpcRunning(params: {
+  id: string;
+  name: string;
+  task: string;
+  startTime: number;
+  sessionFile: string;
+  loadout: SubagentLoadout;
+  prompt: string;
+  artifactDir: string;
+  factory?: RpcChildFactory;
+}): RunningSubagent {
+  // Strict role contract, re-checked on every spawn AND resume from the
+  // persisted loadout. Nothing is constructed before this passes.
+  const role = assertRpcRoleContract(params.loadout);
+  const args = [
+    "--session", params.sessionFile,
+    "--name", params.name,
+    ...(role === "researcher" ? ["--no-context-files", "--no-skills", "--no-prompt-templates"] : []),
+    ...(params.loadout.agentDir ? ["--agent-dir", params.loadout.agentDir] : []),
+    ...buildSandboxArgs(params.loadout, { artifactDir: params.artifactDir, name: params.name }),
+  ];
+  let running: RunningSubagent | undefined;
+  let child: PiRpcChild;
+  let statusState = createStatusState({ source: "pi", startTimeMs: params.startTime });
+  let sequence = 0;
+  child = (params.factory ?? ((options) => new PiRpcChild(options)))({
+    args,
+    cwd: params.loadout.cwd ?? undefined,
+    onEvent(record) {
+      statusState = observeRpcRecord(running, statusState, record, ++sequence);
+    },
+    onUiRequest(request) {
+      // RPC support roles have no ask_question tool. Cancel dialogs from any
+      // explicitly allowlisted extension rather than parking the run forever.
+      if (request.method === "confirm") child.respondUi(request.id, { confirmed: false });
+      else if (["select", "input", "editor"].includes(request.method)) {
+        child.respondUi(request.id, { cancelled: true });
+      }
+    },
+  });
+  running = {
+    id: params.id,
+    name: params.name,
+    task: params.task,
+    agent: params.loadout.agent ?? undefined,
+    rpc: child,
+    rpcPrompt: params.prompt,
+    startTime: params.startTime,
+    sessionFile: params.sessionFile,
+    interactive: false,
+    statusState,
+  };
+  runningSubagents.set(params.id, running);
+  return running;
+}
+
 export const __test__ = {
   borderLine,
   getShellReadyDelayMs,
@@ -1137,8 +1485,15 @@ export const __test__ = {
   reservedNames,
   steerSubagent,
   handleSubagentSteer,
+  handleRpcSubagentSteer,
   resolveResultPresentation,
   resolveResumeLaunchBehavior,
+  shouldUseRpcBackend,
+  assertRpcRoleContract,
+  buildSandboxArgs,
+  createRpcRunning,
+  launchSubagent,
+  watchSubagent,
   runningSubagents,
   formatElapsed,
   formatTokens,
@@ -1146,6 +1501,8 @@ export const __test__ = {
   contextWindowFor,
   formatUsageSegments,
   widgetIcon,
+  updateWidget,
+  setLatestContext: (ctx: ExtensionContext | null) => { latestCtx = ctx; },
 };
 
 function startWidgetRefresh() {
@@ -1166,7 +1523,7 @@ function startWidgetRefresh() {
 async function launchSubagent(
   params: typeof SubagentParams.static,
   ctx: { sessionManager: { getSessionFile(): string | null; getSessionId(): string; getSessionDir(): string }; cwd: string },
-  options?: { surface?: string },
+  options?: { surface?: string; rpcFactory?: RpcChildFactory },
 ): Promise<RunningSubagent> {
   const startTime = Date.now();
   const id = Math.random().toString(16).slice(2, 10);
@@ -1177,6 +1534,25 @@ async function launchSubagent(
   const effectiveSkills = agentDefs?.skills;
   const effectiveThinking = agentDefs?.thinking;
   const effectiveInteractive = resolveEffectiveInteractive(params, agentDefs);
+  const useRpc = options?.rpcFactory !== undefined || shouldUseRpcBackend(params.agent);
+  if (useRpc && agentDefs?.cli === "claude") {
+    throw new Error("RPC support roles support only the Pi backend, not cli: claude; no pane was opened.");
+  }
+  if (useRpc && effectiveSkills) {
+    throw new Error("RPC support roles do not yet expand agent skills; refusing rather than changing the prompt contract.");
+  }
+  if (managedLayoutRuntime.active) {
+    if (agentDefs?.cli === "claude") {
+      throw new Error("Managed layout supports Pi agents only; no pane was opened for cli: claude.");
+    }
+    if (options?.surface) {
+      throw new Error("A pre-created surface cannot be combined with the managed layout; no pane was opened.");
+    }
+    // A managed pane is never a legacy split: either the visible allocator
+    // opens it or the spawn is refused here, before anything is created.
+    const managedRefusal = useRpc ? undefined : managedPaneRefusal(params.agent);
+    if (managedRefusal) throw new Error(managedRefusal);
+  }
 
   const sessionFile = ctx.sessionManager.getSessionFile();
   if (!sessionFile) throw new Error("No session file");
@@ -1199,16 +1575,18 @@ async function launchSubagent(
   ].join("-");
   const subagentSessionFile = join(sessionDir, `${timestamp}_${uuid}.jsonl`);
 
-  // Use pre-created surface (parallel mode) or create a new one.
-  // For new surfaces, pause briefly so the shell is ready before sending the command.
+  // All fallible preparation below happens BEFORE the pane is created, so a
+  // failure during preparation leaves no orphan pane. The pane is created right
+  // before the launch command is sent; from that point any error closes the
+  // pane (per-path try/catch below), so a failed launch never leaves an
+  // uncounted idle pane behind.
   const surfacePreCreated = !!options?.surface;
-  const surface = options?.surface ?? createSurface(params.name, params.agent);
-  if (!surfacePreCreated) {
-    await new Promise<void>((resolve) => setTimeout(resolve, getShellReadyDelayMs()));
-  }
 
   const launchBehavior = resolveLaunchBehavior(params, agentDefs);
 
+  if (useRpc && launchBehavior.inheritsConversationContext) {
+    throw new Error("RPC support roles cannot fork the parent transcript; use a standalone session.");
+  }
   if (launchBehavior.seededSessionMode) {
     seedSubagentSessionFile({
       mode: launchBehavior.seededSessionMode,
@@ -1279,14 +1657,26 @@ async function launchSubagent(
       .replace(/^-|-$/g, "") || "subagent"}-${id}.sh`;
     const launchScriptFile = join(artifactDir, "subagent-scripts", launchScriptName);
 
-    sendLongCommand(surface, command, {
-      scriptPath: launchScriptFile,
-      scriptPreamble: [
-        `# Claude Code subagent launch script for ${params.name}`,
-        `# Generated: ${new Date().toISOString()}`,
-        `# Surface: ${surface}`,
-      ].join("\n"),
-    });
+    const surface =
+      options?.surface ?? createSubagentSurface(params.name, params.agent, managedLayoutRuntime.context);
+    try {
+      if (!surfacePreCreated) {
+        await new Promise<void>((resolve) => setTimeout(resolve, getShellReadyDelayMs()));
+      }
+      sendLongCommand(surface, command, {
+        scriptPath: launchScriptFile,
+        scriptPreamble: [
+          `# Claude Code subagent launch script for ${params.name}`,
+          `# Generated: ${new Date().toISOString()}`,
+          `# Surface: ${surface}`,
+        ].join("\n"),
+      });
+    } catch (err) {
+      // Launch failed after the pane existed — close it through the same
+      // backend so no orphan, uncounted pane is left behind.
+      const cleanupError = closeSubagentPane(surface, managedLayoutRuntime.context);
+      throw cleanupError ? new Error(`${errorText(err)}; pane close failed: ${cleanupError}`) : err;
+    }
 
     const running: RunningSubagent = {
       id,
@@ -1308,6 +1698,45 @@ async function launchSubagent(
 
     runningSubagents.set(id, running);
     return running;
+  }
+
+  if (useRpc) {
+    if (grantSpawning) {
+      throw new Error("RPC support roles cannot spawn nested agents; no process was started.");
+    }
+    const toolAllowlist = buildSubagentToolAllowlist(effectiveTools, { includeControlTools: false });
+    if (!toolAllowlist) {
+      throw new Error("RPC support roles require an explicit tools allowlist; no process was started.");
+    }
+    const resolvedAgentDir =
+      localAgentDir && existsSync(localAgentDir)
+        ? localAgentDir
+        : process.env.PI_CODING_AGENT_DIR ?? null;
+    const loadout: SubagentLoadout = {
+      agent: params.agent ?? null,
+      toolAllowlist,
+      model: effectiveModel ?? null,
+      thinking: effectiveThinking ?? null,
+      systemPromptMode: systemPromptMode ?? null,
+      identity: identityInSystemPrompt ? identity : null,
+      spawnable: null,
+      autoExit: true,
+      cwd: effectiveCwd ?? null,
+      agentDir: resolvedAgentDir,
+      backend: "rpc",
+    };
+    writeSubagentLoadout(subagentSessionFile, loadout);
+    return createRpcRunning({
+      id,
+      name: params.name,
+      task: params.task,
+      startTime,
+      sessionFile: subagentSessionFile,
+      loadout,
+      prompt: fullTask,
+      artifactDir,
+      factory: options?.rpcFactory,
+    });
   }
 
   // ── Pi CLI path ──
@@ -1354,82 +1783,106 @@ async function launchSubagent(
   // the shared helper (same code path resume uses — they can't drift).
   applySandboxToParts(parts, loadout, { artifactDir, name: params.name });
 
-  // Build env prefix: subagent identity + config dir propagation + spawn allowlist
-  const envParts: string[] = [];
+  let launchScriptFile: string;
 
-  if (resolvedAgentDir) {
-    envParts.push(`PI_CODING_AGENT_DIR=${shellEscape(resolvedAgentDir)}`);
-  }
+  // Create the pane. Everything from here on runs with the pane open, so any
+  // error closes it — a failed launch never leaves an uncounted idle pane.
+  const surface =
+    options?.surface ?? createSubagentSurface(params.name, params.agent, managedLayoutRuntime.context);
+  try {
+    if (!surfacePreCreated) {
+      await new Promise<void>((resolve) => setTimeout(resolve, getShellReadyDelayMs()));
+    }
 
-  if (grantSpawning && agentDefs?.subagentAgents) {
-    envParts.push(`PI_SUBAGENT_ALLOWED=${shellEscape(agentDefs.subagentAgents.join(","))}`);
-  }
-  envParts.push(`PI_SUBAGENT_DEPTH=${Math.max(0, Number(process.env.PI_SUBAGENT_DEPTH) || 0) + 1}`);
-  envParts.push(`PI_SUBAGENT_NAME=${shellEscape(params.name)}`);
-  if (params.agent) {
-    envParts.push(`PI_SUBAGENT_AGENT=${shellEscape(params.agent)}`);
-  }
-  if (agentDefs?.autoExit) {
-    envParts.push(`PI_SUBAGENT_AUTO_EXIT=1`);
-  }
-  envParts.push(`PI_SUBAGENT_SESSION=${shellEscape(subagentSessionFile)}`);
-  envParts.push(`PI_SUBAGENT_ID=${shellEscape(id)}`);
-  envParts.push(`PI_SUBAGENT_ACTIVITY_FILE=${shellEscape(activityFile)}`);
-  envParts.push(`PI_SUBAGENT_SURFACE=${shellEscape(surface)}`);
-  const envPrefix = envParts.join(" ") + " ";
+    // Build env prefix: subagent identity + config dir propagation + spawn allowlist
+    const envParts: string[] = [];
 
-  // Pass task and skill prompts to the sub-agent.
-  // Only full-context fork mode gets a direct task argument because it already
-  // inherits the parent conversation. Blank-session modes use artifact-backed
-  // handoff so the wrapper instructions arrive as the initial user message.
-  let taskArg: string;
-  if (launchBehavior.taskDelivery === "direct") {
-    taskArg = fullTask;
-  } else {
-    const timestamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
-    const safeName = params.name
+    if (resolvedAgentDir) {
+      envParts.push(`PI_CODING_AGENT_DIR=${shellEscape(resolvedAgentDir)}`);
+    }
+
+    if (grantSpawning && agentDefs?.subagentAgents) {
+      envParts.push(`PI_SUBAGENT_ALLOWED=${shellEscape(agentDefs.subagentAgents.join(","))}`);
+    }
+    envParts.push(`PI_SUBAGENT_DEPTH=${Math.max(0, Number(process.env.PI_SUBAGENT_DEPTH) || 0) + 1}`);
+    envParts.push(`PI_SUBAGENT_NAME=${shellEscape(params.name)}`);
+    if (params.agent) {
+      envParts.push(`PI_SUBAGENT_AGENT=${shellEscape(params.agent)}`);
+    }
+    if (agentDefs?.autoExit) {
+      envParts.push(`PI_SUBAGENT_AUTO_EXIT=1`);
+    }
+    envParts.push(`PI_SUBAGENT_SESSION=${shellEscape(subagentSessionFile)}`);
+    envParts.push(`PI_SUBAGENT_ID=${shellEscape(id)}`);
+    envParts.push(`PI_SUBAGENT_ACTIVITY_FILE=${shellEscape(activityFile)}`);
+    envParts.push(`PI_SUBAGENT_SURFACE=${shellEscape(surface)}`);
+    if (managedLayoutRuntime.context) {
+      for (const [key, value] of Object.entries(
+        managedLayoutEnvironment(managedLayoutRuntime.context.target),
+      )) {
+        envParts.push(`${key}=${shellEscape(value)}`);
+      }
+    }
+    const envPrefix = envParts.join(" ") + " ";
+
+    // Pass task and skill prompts to the sub-agent.
+    // Only full-context fork mode gets a direct task argument because it already
+    // inherits the parent conversation. Blank-session modes use artifact-backed
+    // handoff so the wrapper instructions arrive as the initial user message.
+    let taskArg: string;
+    if (launchBehavior.taskDelivery === "direct") {
+      taskArg = fullTask;
+    } else {
+      const timestamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
+      const safeName = params.name
+        .toLowerCase()
+        .replace(/[^a-z0-9\s-]/g, "") // strip everything except alphanumeric, spaces, hyphens
+        .replace(/\s+/g, "-") // spaces to hyphens
+        .replace(/-+/g, "-") // collapse multiple hyphens
+        .replace(/^-|-$/g, ""); // trim leading/trailing hyphens
+      const artifactName = `context/${safeName || "subagent"}-${timestamp}.md`;
+      const artifactPath = join(artifactDir, artifactName);
+      mkdirSync(dirname(artifactPath), { recursive: true });
+      writeFileSync(artifactPath, fullTask, "utf8");
+      taskArg = `@${artifactPath}`;
+    }
+
+    for (const promptArg of buildPiPromptArgs({
+      effectiveSkills,
+      taskDelivery: launchBehavior.taskDelivery,
+      taskArg,
+    })) {
+      parts.push(shellEscape(promptArg));
+    }
+
+    // Resolve cwd — param overrides agent default, supports absolute and relative paths.
+    // This was already computed above so session placement, PI_CODING_AGENT_DIR, and cd agree.
+    const cdPrefix = effectiveCwd ? `cd ${shellEscape(effectiveCwd)} && ` : "";
+
+    const piCommand = cdPrefix + envPrefix + parts.join(" ");
+    const command = `${piCommand}; echo '__SUBAGENT_DONE_'$?'__'`;
+    const launchScriptName = `${(params.name || "subagent")
       .toLowerCase()
-      .replace(/[^a-z0-9\s-]/g, "") // strip everything except alphanumeric, spaces, hyphens
-      .replace(/\s+/g, "-") // spaces to hyphens
-      .replace(/-+/g, "-") // collapse multiple hyphens
-      .replace(/^-|-$/g, ""); // trim leading/trailing hyphens
-    const artifactName = `context/${safeName || "subagent"}-${timestamp}.md`;
-    const artifactPath = join(artifactDir, artifactName);
-    mkdirSync(dirname(artifactPath), { recursive: true });
-    writeFileSync(artifactPath, fullTask, "utf8");
-    taskArg = `@${artifactPath}`;
+      .replace(/[^a-z0-9\s-]/g, "")
+      .replace(/\s+/g, "-")
+      .replace(/-+/g, "-")
+      .replace(/^-|-$/g, "") || "subagent"}-${id}.sh`;
+    launchScriptFile = join(artifactDir, "subagent-scripts", launchScriptName);
+    sendLongCommand(surface, command, {
+      scriptPath: launchScriptFile,
+      scriptPreamble: [
+        `# Subagent launch script for ${params.name}`,
+        `# Generated: ${new Date().toISOString()}`,
+        `# Session: ${subagentSessionFile}`,
+        `# Surface: ${surface}`,
+      ].join("\n"),
+    });
+  } catch (err) {
+    // Launch failed after the pane existed — close it through the backend that
+    // opened it so no orphan, uncounted pane (an idle shell) is left behind.
+    const cleanupError = closeSubagentPane(surface, managedLayoutRuntime.context);
+    throw cleanupError ? new Error(`${errorText(err)}; pane close failed: ${cleanupError}`) : err;
   }
-
-  for (const promptArg of buildPiPromptArgs({
-    effectiveSkills,
-    taskDelivery: launchBehavior.taskDelivery,
-    taskArg,
-  })) {
-    parts.push(shellEscape(promptArg));
-  }
-
-  // Resolve cwd — param overrides agent default, supports absolute and relative paths.
-  // This was already computed above so session placement, PI_CODING_AGENT_DIR, and cd agree.
-  const cdPrefix = effectiveCwd ? `cd ${shellEscape(effectiveCwd)} && ` : "";
-
-  const piCommand = cdPrefix + envPrefix + parts.join(" ");
-  const command = `${piCommand}; echo '__SUBAGENT_DONE_'$?'__'`;
-  const launchScriptName = `${(params.name || "subagent")
-    .toLowerCase()
-    .replace(/[^a-z0-9\s-]/g, "")
-    .replace(/\s+/g, "-")
-    .replace(/-+/g, "-")
-    .replace(/^-|-$/g, "") || "subagent"}-${id}.sh`;
-  const launchScriptFile = join(artifactDir, "subagent-scripts", launchScriptName);
-  sendLongCommand(surface, command, {
-    scriptPath: launchScriptFile,
-    scriptPreamble: [
-      `# Subagent launch script for ${params.name}`,
-      `# Generated: ${new Date().toISOString()}`,
-      `# Session: ${subagentSessionFile}`,
-      `# Surface: ${surface}`,
-    ].join("\n"),
-  });
 
   const running: RunningSubagent = {
     id,
@@ -1437,6 +1890,7 @@ async function launchSubagent(
     task: params.task,
     agent: params.agent,
     surface,
+    managedLayout: managedLayoutRuntime.context,
     startTime,
     sessionFile: subagentSessionFile,
     launchScriptFile,
@@ -1520,24 +1974,109 @@ function deliverPendingQuestion(running: RunningSubagent): void {
   );
 }
 
+/** Build the timeout/cancelled result for a run that ended non-organically. */
+function terminalSubagentResult(
+  running: RunningSubagent,
+  endState: "timeout" | "cancelled",
+  cleanupError?: string,
+): SubagentResult {
+  const elapsed = Math.floor((Date.now() - running.startTime) / 1000);
+  const cleanup = cleanupError ? { cleanupError } : {};
+  if (endState === "timeout") {
+    return {
+      name: running.name,
+      task: running.task,
+      summary: "Subagent timed out.",
+      exitCode: 1,
+      elapsed,
+      error: "timeout",
+      status: "timeout",
+      sessionFile: running.sessionFile,
+      backend: running.rpc ? "rpc" : undefined,
+      ...cleanup,
+    };
+  }
+  return {
+    name: running.name,
+    task: running.task,
+    summary: "Subagent cancelled.",
+    exitCode: 1,
+    elapsed,
+    error: "cancelled",
+    status: "cancelled",
+    sessionFile: running.sessionFile,
+    backend: running.rpc ? "rpc" : undefined,
+    ...cleanup,
+  };
+}
+
 async function watchSubagent(
   running: RunningSubagent,
-  signal: AbortSignal,
+  watcher: AbortController,
 ): Promise<SubagentResult> {
   const { name, task, surface, startTime, sessionFile } = running;
 
+  // Total per-worker timeout (waiting included), armed from launch. The
+  // lifecycle records "timeout" BEFORE the abort fires, so the catch path can
+  // distinguish a timeout from a cancel or a shutdown abort. First terminal
+  // writer wins: a poll success landing at the same moment as the timer can
+  // never be overwritten, and an already-terminal run never re-arms.
+  const lifecycle = new RunLifecycle({
+    timeoutMs: WORKER_TIMEOUT_MS,
+    onTimeout: () => watcher.abort(new Error("timeout")),
+  });
+  running.lifecycle = lifecycle;
+  lifecycle.arm();
+  const signal = AbortSignal.any([watcher.signal, getModuleAbortSignal()]);
+  const abortRpc = () => running.rpc?.abort();
+  if (running.rpc) {
+    if (signal.aborted) abortRpc();
+    else signal.addEventListener("abort", abortRpc, { once: true });
+  }
+
   try {
-    const result = await pollForExit(surface, AbortSignal.any([signal, getModuleAbortSignal()]), {
-      interval: 1000,
-      sessionFile,
-      sentinelFile: running.sentinelFile,
-      onTick() {
-        observeRunningSubagent(running);
-        deliverPendingQuestion(running);
-      },
-    });
+    let result: { exitCode: number; errorMessage?: string; summary?: string; aborted?: boolean };
+    if (running.rpc) {
+      const run = await running.rpc.run(running.rpcPrompt ?? task);
+      let summary = run.text;
+      if (!run.aborted) {
+        try {
+          const last = await running.rpc.send({ type: "get_last_assistant_text" }) as { text?: string | null };
+          if (typeof last.text === "string" && last.text.trim()) summary = last.text;
+        } catch {
+          // The streamed final text remains a valid fallback during shutdown races.
+        }
+      }
+      result = { exitCode: 0, summary, aborted: run.aborted };
+    } else {
+      result = await pollForExit(surface!, signal, {
+        interval: 1000,
+        sessionFile,
+        sentinelFile: running.sentinelFile,
+        // Managed panes are audited: a pane that vanished (manual close) ends
+        // the poll instead of hanging, and its close is reconciled below.
+        missingSurface: running.managedLayout ? "error" : undefined,
+        onTick() {
+          observeRunningSubagent(running);
+          deliverPendingQuestion(running);
+        },
+      });
+    }
+    if (result.aborted) lifecycle.cancel();
 
     const elapsed = Math.floor((Date.now() - startTime) / 1000);
+
+    // First terminal writer wins: a timeout or cancel may have fired while the
+    // poll's final I/O (sidecar read / screen capture) was in flight. A poll
+    // result that lands after that must NOT be reported as a success — it is
+    // discarded in favor of the recorded terminal state. (The close is
+    // best-effort: the pane may already be gone.)
+    const exitOutcome = resolveExitOutcome(lifecycle, signal);
+    if (exitOutcome.outcome === "terminal") {
+      const cleanupError = closeRunningPane(running);
+      runningSubagents.delete(running.id);
+      return terminalSubagentResult(running, exitOutcome.endState, cleanupError);
+    }
 
     if (running.cli === "claude") {
       // Claude Code result extraction
@@ -1550,7 +2089,7 @@ async function watchSubagent(
       }
 
       if (!summary) {
-        summary = readScreen(surface, 200)
+        summary = readScreen(surface!, 200)
           .replace(/__SUBAGENT_DONE_\d+__/, "")
           .trimEnd();
       }
@@ -1569,15 +2108,21 @@ async function watchSubagent(
         try { unlinkSync(running.sentinelFile + ".transcript"); } catch {}
       }
 
-      closeSurface(surface);
+      const cleanupError = closeRunningPane(running);
       runningSubagents.delete(running.id);
 
-      return { name, task, summary, exitCode: result.exitCode, elapsed, ...(sessionId ? { claudeSessionId: sessionId } : {}) };
+      return {
+        name, task, summary, exitCode: result.exitCode, elapsed,
+        ...(sessionId ? { claudeSessionId: sessionId } : {}),
+        ...(cleanupError ? { cleanupError } : {}),
+      };
     }
 
     // Pi subagent result extraction
     let summary: string;
-    if (existsSync(sessionFile)) {
+    if (running.rpc) {
+      summary = result.summary?.trim() || "Sub-agent exited without output";
+    } else if (existsSync(sessionFile)) {
       const allEntries = getNewEntries(sessionFile, 0);
       summary =
         findLastAssistantMessage(allEntries) ??
@@ -1597,12 +2142,13 @@ async function watchSubagent(
     const stats = existsSync(sessionFile) ? summarizeSessionStats(sessionFile) : null;
     const subagentSessionId = existsSync(sessionFile) ? getSessionId(sessionFile) : null;
 
-    closeSurface(surface);
+    const cleanupError = closeRunningPane(running);
     runningSubagents.delete(running.id);
 
     return {
       name,
       task,
+      backend: running.rpc ? "rpc" : undefined,
       summary,
       sessionFile,
       ...(subagentSessionId ? { sessionId: subagentSessionId } : {}),
@@ -1610,23 +2156,22 @@ async function watchSubagent(
       elapsed,
       ...(result.errorMessage ? { errorMessage: result.errorMessage } : {}),
       ...(stats ? { stats } : {}),
+      ...(cleanupError ? { cleanupError } : {}),
     };
   } catch (err: any) {
-    try {
-      closeSurface(surface);
-    } catch {}
+    const endState = lifecycle.endState;
+    lifecycle.dispose();
+    const cleanupError = closeRunningPane(running);
     runningSubagents.delete(running.id);
 
+    if (endState === "timeout" || endState === "cancelled") {
+      return terminalSubagentResult(running, endState, cleanupError);
+    }
+
+    // Module-level abort (session shutdown / reload) is a cancellation, not a
+    // success and not a generic poll error.
     if (signal.aborted) {
-      return {
-        name,
-        task,
-        summary: "Subagent cancelled.",
-        exitCode: 1,
-        elapsed: Math.floor((Date.now() - startTime) / 1000),
-        error: "cancelled",
-        sessionFile,
-      };
+      return terminalSubagentResult(running, "cancelled", cleanupError);
     }
     return {
       name,
@@ -1635,7 +2180,14 @@ async function watchSubagent(
       exitCode: 1,
       elapsed: Math.floor((Date.now() - startTime) / 1000),
       error: err?.message ?? String(err),
+      ...(running.rpc ? { backend: "rpc" as const, errorMessage: err?.message ?? String(err) } : {}),
+      ...(cleanupError ? { cleanupError } : {}),
     };
+  } finally {
+    if (running.rpc) {
+      signal.removeEventListener("abort", abortRpc);
+      await running.rpc.stop();
+    }
   }
 }
 
@@ -1644,6 +2196,17 @@ export default function subagentsExtension(pi: ExtensionAPI) {
   // Capture the UI context for widget updates
   pi.on("session_start", (_event, ctx) => {
     latestCtx = ctx;
+    // Managed layout is resolved once per session: the root owns the full
+    // window until a visible worker splits it, a nested manager inherits the
+    // target. A refusal is reported here and repeated by every pane-opening
+    // path — nothing falls back to a legacy split.
+    managedLayoutRuntime = resolveManagedLayoutRuntime(ctx.sessionManager.getSessionId());
+    if (managedLayoutRuntime.refusal) {
+      ctx.ui.notify(
+        `Managed subagent layout unavailable: ${managedLayoutRuntime.refusal}`,
+        "error",
+      );
+    }
     // pi runs multiple sessions in one process. A prior session's shutdown
     // aborts the shared module poll-abort controller; install a fresh one so
     // subagents spawned in this session aren't watched against a dead signal.
@@ -1656,11 +2219,10 @@ export default function subagentsExtension(pi: ExtensionAPI) {
 
   // Clean up on session shutdown
   pi.on("session_shutdown", (_event, _ctx) => {
-    if (widgetInterval) {
-      clearInterval(widgetInterval);
-      widgetInterval = null;
-      (globalThis as any)[WIDGET_INTERVAL_KEY] = null;
-    }
+    // The captured ctx dies with this session (including /reload), so the timer
+    // restarting from it would only throw.
+    latestCtx = null;
+    stopWidgetRefresh();
     if (statusInterval) {
       clearInterval(statusInterval);
       statusInterval = null;
@@ -1672,6 +2234,8 @@ export default function subagentsExtension(pi: ExtensionAPI) {
       agent.abortController?.abort();
     }
     runningSubagents.clear();
+    delegationSlots.reset();
+    resumeNameReservations.reset();
   });
 
   // The spawning tools are always registered here. Whether a child process can
@@ -1684,14 +2248,14 @@ export default function subagentsExtension(pi: ExtensionAPI) {
       name: "subagent",
       label: "Subagent",
       description:
-        "Spawn a sub-agent in a dedicated terminal multiplexer pane. " +
+        "Spawn a sub-agent asynchronously in its configured pane or RPC backend. " +
         "This is a fire-and-forget async tool: the call returns immediately with only an acknowledgement. " +
         "When the sub-agent finishes, the harness AUTOMATICALLY delivers its result as a steer message that wakes you up and starts a new turn — you do not need to do anything to receive it. " +
         "DO NOT write polling loops, sleep/wait commands, tail/watch scripts, or repeatedly read session/log files to detect completion. DO NOT call subagents_list or any other tool to 'check' status. All of that is wasted work — the harness handles delivery for you. " +
         "DO NOT fabricate, assume, or summarize results after calling this tool. " +
         "After spawning, either end your turn immediately, or work on other independent tasks (including spawning more subagents in parallel). The harness will wake you with the result when it is ready.",
       promptSnippet:
-        "Spawn a sub-agent in a dedicated terminal multiplexer pane. " +
+        "Spawn a sub-agent asynchronously in its configured pane or RPC backend. " +
         "This is a fire-and-forget async tool: the call returns immediately with only an acknowledgement. " +
         "When the sub-agent finishes, the harness AUTOMATICALLY delivers its result as a steer message that wakes you up and starts a new turn — you do not need to do anything to receive it. " +
         "DO NOT write polling loops, sleep/wait commands, tail/watch scripts, or repeatedly read session/log files to detect completion. DO NOT call subagents_list or any other tool to 'check' status. All of that is wasted work — the harness handles delivery for you. " +
@@ -1757,10 +2321,22 @@ export default function subagentsExtension(pi: ExtensionAPI) {
           };
         }
 
-        // Validate prerequisites (need mux + a session file to derive the
-        // artifact dir that hosts this session's name registry).
-        if (!isMuxAvailable()) {
+        // RPC support roles need no multiplexer; every other backend keeps the guard.
+        if (!shouldUseRpcBackend(params.agent) && !isMuxAvailable()) {
           return muxUnavailableResult();
+        }
+
+        // Managed layout: a pane is either allocated by the managed allocator
+        // or refused. Support roles must stay pane-free through their RPC
+        // backend; conflicts and unusable psmux never open a legacy pane.
+        const managedRefusal = shouldUseRpcBackend(params.agent)
+          ? undefined
+          : managedPaneRefusal(params.agent);
+        if (managedRefusal) {
+          return {
+            content: [{ type: "text" as const, text: managedRefusal }],
+            details: { error: "managed layout refusal" },
+          };
         }
 
         if (!ctx.sessionManager.getSessionFile()) {
@@ -1782,27 +2358,42 @@ export default function subagentsExtension(pi: ExtensionAPI) {
           ctx.sessionManager.getSessionId(),
         );
 
+        // Delegation ceiling: reserve a slot synchronously — before any await
+        // or tmux split — so simultaneous parallel spawns each either get a
+        // distinct slot or a readable refusal. Refusal is returned directly;
+        // nothing is queued.
+        const slot = delegationSlots.tryReserve();
+        if (!slot.ok) {
+          return {
+            content: [{ type: "text" as const, text: slot.refusal }],
+            details: { error: "delegation limit reached" },
+          };
+        }
+
         // Default the cosmetic pane label to the agent name when omitted,
         // disambiguating against running subagents, in-flight reservations, and
         // every name already in the registry — so names stay unique across the
-        // whole session, running or finished. Reserve the chosen name
-        // synchronously (before any await) so parallel spawns don't collide.
+        // whole session, running or finished. The name is reserved inside the
+        // try below so the single finally protects both reservations.
         let reservedName: string | null = null;
-        if (!params.name?.trim()) {
-          const registryNames = new Set(Object.keys(readNameRegistry(parentArtifactDir)));
-          params.name = uniqueRunningName(params.agent, registryNames);
-          reservedName = params.name;
-          reservedNames.add(reservedName);
-        }
-
-        // Launch the subagent (creates pane, sends command). Release the name
-        // reservation once it registers in runningSubagents (or launch fails) —
-        // from then on uniqueRunningName tracks it via the running map.
         let running;
         try {
+          if (!params.name?.trim()) {
+            const registryNames = new Set(Object.keys(readNameRegistry(parentArtifactDir)));
+            params.name = uniqueRunningName(params.agent, registryNames);
+            reservedName = params.name;
+            reservedNames.add(reservedName);
+          }
+          // Launch the subagent (creates pane, sends command).
           running = await launchSubagent(params, ctx);
         } finally {
+          // One finally owns both in-flight reservations: the cosmetic name
+          // once the child registers in runningSubagents (or the launch
+          // fails), and the delegation slot in every case — release() is
+          // idempotent and reset-safe, and on success the running map is the
+          // single source of truth for the active count.
           if (reservedName) reservedNames.delete(reservedName);
+          slot.release();
         }
 
         // Persist name → session so subagent_message({ name }) can resume this
@@ -1823,11 +2414,14 @@ export default function subagentsExtension(pi: ExtensionAPI) {
         startStatusRefresh(pi);
 
         // Fire-and-forget: start watching in background
-        watchSubagent(running, watcherAbort.signal)
+        watchSubagent(running, watcherAbort)
           .then((result) => {
             updateWidget(); // reflect removal from Map immediately
 
-            const presentation = resolveResultPresentation(result, running.name);
+            const presentation = withCleanupNote(
+              resolveResultPresentation(result, running.name),
+              result.cleanupError,
+            );
 
             pi.sendMessage(
               {
@@ -1841,10 +2435,12 @@ export default function subagentsExtension(pi: ExtensionAPI) {
                   exitCode: result.exitCode,
                   elapsed: result.elapsed,
                   sessionFile: result.sessionFile,
+                  ...(result.status ? { status: result.status } : {}),
                   ...(result.sessionId ? { sessionId: result.sessionId } : {}),
                   ...(result.errorMessage ? { errorMessage: result.errorMessage } : {}),
                   ...(result.claudeSessionId ? { claudeSessionId: result.claudeSessionId } : {}),
                   ...(result.stats ? { stats: result.stats } : {}),
+                  ...(result.cleanupError ? { cleanupError: result.cleanupError } : {}),
                 },
               },
               { triggerTurn: true, deliverAs: "steer" },
@@ -2077,15 +2673,13 @@ export default function subagentsExtension(pi: ExtensionAPI) {
           return { content: [{ type: "text" as const, text: err }], details: { error: err } };
         }
 
-        if (!isMuxAvailable()) {
-          return muxUnavailableResult();
-        }
-
         // ── Steer a running subagent ──
         // A name that matches a currently-running subagent always steers it.
         const runningMatch = Array.from(runningSubagents.values()).find((r) => r.name === requestedName);
         if (runningMatch) {
-          return handleSubagentSteer({ name: requestedName, message: params.message });
+          return runningMatch.rpc
+            ? handleRpcSubagentSteer(runningMatch, params.message)
+            : handleSubagentSteer({ name: requestedName, message: params.message });
         }
 
         // ── Resume a finished session by name ──
@@ -2123,8 +2717,9 @@ export default function subagentsExtension(pi: ExtensionAPI) {
         // mutating the same .jsonl corrupts it. Steer it by name instead.
         for (const r of runningSubagents.values()) {
           if (resolve(r.sessionFile) === resolve(sessionPath)) {
-            const err = `Subagent "${requestedName}" is still running as "${r.name}". Your message will steer it; resending as a steer.`;
-            return handleSubagentSteer({ name: r.name, message: params.message });
+            return r.rpc
+              ? handleRpcSubagentSteer(r, params.message)
+              : handleSubagentSteer({ name: r.name, message: params.message });
           }
         }
 
@@ -2141,6 +2736,23 @@ export default function subagentsExtension(pi: ExtensionAPI) {
           return { content: [{ type: "text" as const, text: err }], details: { error: err } };
         }
 
+        if (loadout.backend !== "rpc" && !isMuxAvailable()) {
+          return muxUnavailableResult();
+        }
+
+        // A resume reuses the backend that opened the pane. In managed mode an
+        // inherited or newly allocated pane must still be a visible managed
+        // pane; there is no legacy fallback.
+        if (loadout.backend !== "rpc") {
+          const managedRefusal = managedPaneRefusal(loadout.agent ?? undefined);
+          if (managedRefusal) {
+            return {
+              content: [{ type: "text" as const, text: managedRefusal }],
+              details: { error: "managed layout refusal" },
+            };
+          }
+        }
+
         const resumedSessionId = entry.sessionId ?? getSessionId(sessionPath) ?? requestedName;
 
         // Record entry count before resuming so we can extract new messages.
@@ -2148,109 +2760,188 @@ export default function subagentsExtension(pi: ExtensionAPI) {
         // transcript doesn't block the UI.
         const entryCountBefore = countSessionEntryLines(sessionPath);
 
-        const surface = createSurface(name, loadout.agent ?? undefined);
-        await new Promise<void>((resolve) => setTimeout(resolve, getShellReadyDelayMs()));
+        // Resuming opens a NEW pane, so the same guards as a fresh spawn apply
+        // — plus one specific to resume: two simultaneous resumes of the same
+        // name would open two panes writing the same session file (corrupting
+        // it). The name is reserved for the whole launch; the reservation is
+        // held until the resumed run transfers into runningSubagents and
+        // released in the finally below (or on failure). Everything from here
+        // to the first await is synchronous, so concurrent calls cannot
+        // interleave between the checks and the reservations. Steering a pane
+        // that is already active never reaches this point. Refusals are
+        // returned directly; nothing is queued.
+        const nameSlot = resumeNameReservations.tryReserve(name);
+        if (!nameSlot.ok) {
+          return {
+            content: [{ type: "text" as const, text: nameSlot.refusal }],
+            details: { error: "resume already in flight" },
+          };
+        }
 
-        // Build pi resume command
-        const parts = ["pi", "--session", shellEscape(sessionPath)];
+        // Delegation ceiling: the resumed child runs at this spawner's depth + 1,
+        // exactly like a fresh spawn.
+        const slot = delegationSlots.tryReserve();
+        if (!slot.ok) {
+          nameSlot.release();
+          return {
+            content: [{ type: "text" as const, text: slot.refusal }],
+            details: { error: "delegation limit reached" },
+          };
+        }
 
-        // Load subagent-done extension so the agent can self-terminate if needed
-        const subagentDonePath = join(SUBAGENTS_DIR, "subagent-done.ts");
-        parts.push("-e", shellEscape(subagentDonePath));
+        let surface: string | undefined;
+        let running: RunningSubagent;
+        let launchScriptFile: string | undefined;
+        try {
+          if (loadout.backend === "rpc") {
+            running = createRpcRunning({
+              id,
+              name,
+              task: message,
+              startTime,
+              sessionFile: sessionPath,
+              loadout,
+              prompt: message,
+              artifactDir: parentArtifactDir,
+            });
+          } else {
+          surface = createSubagentSurface(
+            name,
+            loadout.agent ?? undefined,
+            managedLayoutRuntime.context,
+          );
+          await new Promise<void>((resolve) => setTimeout(resolve, getShellReadyDelayMs()));
 
-        const sessionId = ctx.sessionManager.getSessionId();
-        const artifactDir = getArtifactDir(ctx.sessionManager.getSessionDir(), sessionId);
-        const activityFile = getSubagentActivityFile(artifactDir, id);
-        mkdirSync(dirname(activityFile), { recursive: true });
+          // Build pi resume command
+          const parts = ["pi", "--session", shellEscape(sessionPath)];
 
-        // Replay the model, identity, and default-deny tool/extension sandbox.
-        applySandboxToParts(parts, loadout, { artifactDir, name });
+          // Load subagent-done extension so the agent can self-terminate if needed
+          const subagentDonePath = join(SUBAGENTS_DIR, "subagent-done.ts");
+          parts.push("-e", shellEscape(subagentDonePath));
 
-        let resumeMsgFile: string | undefined;
-        if (params.message) {
-          const msgTimestamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
-          resumeMsgFile = join(
+          const sessionId = ctx.sessionManager.getSessionId();
+          const artifactDir = getArtifactDir(ctx.sessionManager.getSessionDir(), sessionId);
+          const activityFile = getSubagentActivityFile(artifactDir, id);
+          mkdirSync(dirname(activityFile), { recursive: true });
+
+          // Replay the model, identity, and default-deny tool/extension sandbox.
+          applySandboxToParts(parts, loadout, { artifactDir, name });
+
+          let resumeMsgFile: string | undefined;
+          if (params.message) {
+            const msgTimestamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
+            resumeMsgFile = join(
+              artifactDir,
+              "subagent-resume",
+              `${name
+                .toLowerCase()
+                .replace(/[^a-z0-9\s-]/g, "")
+                .replace(/\s+/g, "-")
+                .replace(/-+/g, "-")
+                .replace(/^-|-$/g, "") || "resume"}-${msgTimestamp}.md`,
+            );
+            mkdirSync(dirname(resumeMsgFile), { recursive: true });
+            writeFileSync(resumeMsgFile, message, "utf8");
+            parts.push(shellEscape(`@${resumeMsgFile}`));
+          }
+
+          // Build env prefix — replay the snapshot's config dir + spawn whitelist
+          // so the resumed process resolves the same agents/extensions and keeps
+          // the same nested-spawn restriction it originally ran with.
+          const resumeEnvParts: string[] = [];
+          const resumeAgentDir = loadout.agentDir ?? process.env.PI_CODING_AGENT_DIR ?? null;
+          if (resumeAgentDir) {
+            resumeEnvParts.push(`PI_CODING_AGENT_DIR=${shellEscape(resumeAgentDir)}`);
+          }
+          if (loadout.spawnable && loadout.spawnable.length > 0) {
+            resumeEnvParts.push(`PI_SUBAGENT_ALLOWED=${shellEscape(loadout.spawnable.join(","))}`);
+          }
+          if (loadout.agent) {
+            resumeEnvParts.push(`PI_SUBAGENT_AGENT=${shellEscape(loadout.agent)}`);
+          }
+          resumeEnvParts.push(`PI_SUBAGENT_DEPTH=${Math.max(0, Number(process.env.PI_SUBAGENT_DEPTH) || 0) + 1}`);
+          resumeEnvParts.push(`PI_SUBAGENT_NAME=${shellEscape(name)}`);
+          resumeEnvParts.push(`PI_SUBAGENT_SESSION=${shellEscape(sessionPath)}`);
+          resumeEnvParts.push(`PI_SUBAGENT_ID=${shellEscape(id)}`);
+          resumeEnvParts.push(`PI_SUBAGENT_ACTIVITY_FILE=${shellEscape(activityFile)}`);
+          if (autoExit) {
+            resumeEnvParts.push(`PI_SUBAGENT_AUTO_EXIT=1`);
+          }
+          if (managedLayoutRuntime.context) {
+            for (const [key, value] of Object.entries(
+              managedLayoutEnvironment(managedLayoutRuntime.context.target),
+            )) {
+              resumeEnvParts.push(`${key}=${shellEscape(value)}`);
+            }
+          }
+          const resumeEnvPrefix = resumeEnvParts.join(" ") + " ";
+
+          // Resume in the subagent's original cwd so its tools (safe_bash, edits)
+          // operate where they did before.
+          const resumeCdPrefix = loadout.cwd ? `cd ${shellEscape(loadout.cwd)} && ` : "";
+
+          const command = `${resumeCdPrefix}${resumeEnvPrefix}${parts.join(" ")}; echo '__SUBAGENT_DONE_'$?'__'`;
+          launchScriptFile = join(
             artifactDir,
-            "subagent-resume",
+            "subagent-scripts",
             `${name
               .toLowerCase()
               .replace(/[^a-z0-9\s-]/g, "")
               .replace(/\s+/g, "-")
               .replace(/-+/g, "-")
-              .replace(/^-|-$/g, "") || "resume"}-${msgTimestamp}.md`,
+              .replace(/^-|-$/g, "") || "resume"}-resume-${Date.now()}.sh`,
           );
-          mkdirSync(dirname(resumeMsgFile), { recursive: true });
-          writeFileSync(resumeMsgFile, message, "utf8");
-          parts.push(shellEscape(`@${resumeMsgFile}`));
-        }
+          sendLongCommand(surface, command, {
+            scriptPath: launchScriptFile,
+            scriptPreamble: [
+              `# Subagent resume script for ${name}`,
+              `# Generated: ${new Date().toISOString()}`,
+              `# Session: ${sessionPath}`,
+              `# Surface: ${surface}`,
+              ...(resumeMsgFile ? [`# Resume message file: ${resumeMsgFile}`] : []),
+            ].join("\n"),
+          });
 
-        // Build env prefix — replay the snapshot's config dir + spawn whitelist
-        // so the resumed process resolves the same agents/extensions and keeps
-        // the same nested-spawn restriction it originally ran with.
-        const resumeEnvParts: string[] = [];
-        const resumeAgentDir = loadout.agentDir ?? process.env.PI_CODING_AGENT_DIR ?? null;
-        if (resumeAgentDir) {
-          resumeEnvParts.push(`PI_CODING_AGENT_DIR=${shellEscape(resumeAgentDir)}`);
+          // Register as a running subagent for widget tracking. From this point
+          // the run counts via runningSubagents.
+          running = {
+            id,
+            name,
+            task: message,
+            surface,
+            managedLayout: managedLayoutRuntime.context,
+            startTime,
+            sessionFile: sessionPath,
+            launchScriptFile,
+            activityFile,
+            interactive,
+            statusState: createStatusState({
+              source: "pi",
+              startTimeMs: startTime,
+            }),
+          };
+          runningSubagents.set(id, running);
+          }
+        } catch (err) {
+          // Launch failed after the pane existed — close that pane through the
+          // same backend so no orphan, uncounted process is left behind. The
+          // error propagates as the tool error; the finally below frees both
+          // reservations.
+          if (surface !== undefined) {
+            const cleanupError = closeSubagentPane(surface, managedLayoutRuntime.context);
+            if (cleanupError) {
+              throw new Error(`${errorText(err)}; pane close failed: ${cleanupError}`);
+            }
+          }
+          throw err;
+        } finally {
+          // One finally owns both in-flight reservations: the name once the
+          // resumed run has transferred into runningSubagents (or the launch
+          // failed), and the delegation slot in every case. Both releases are
+          // idempotent and reset-safe.
+          nameSlot.release();
+          slot.release();
         }
-        if (loadout.spawnable && loadout.spawnable.length > 0) {
-          resumeEnvParts.push(`PI_SUBAGENT_ALLOWED=${shellEscape(loadout.spawnable.join(","))}`);
-        }
-        if (loadout.agent) {
-          resumeEnvParts.push(`PI_SUBAGENT_AGENT=${shellEscape(loadout.agent)}`);
-        }
-        resumeEnvParts.push(`PI_SUBAGENT_DEPTH=${Math.max(0, Number(process.env.PI_SUBAGENT_DEPTH) || 0) + 1}`);
-        resumeEnvParts.push(`PI_SUBAGENT_NAME=${shellEscape(name)}`);
-        resumeEnvParts.push(`PI_SUBAGENT_SESSION=${shellEscape(sessionPath)}`);
-        resumeEnvParts.push(`PI_SUBAGENT_ID=${shellEscape(id)}`);
-        resumeEnvParts.push(`PI_SUBAGENT_ACTIVITY_FILE=${shellEscape(activityFile)}`);
-        if (autoExit) {
-          resumeEnvParts.push(`PI_SUBAGENT_AUTO_EXIT=1`);
-        }
-        const resumeEnvPrefix = resumeEnvParts.join(" ") + " ";
-
-        // Resume in the subagent's original cwd so its tools (safe_bash, edits)
-        // operate where they did before.
-        const resumeCdPrefix = loadout.cwd ? `cd ${shellEscape(loadout.cwd)} && ` : "";
-
-        const command = `${resumeCdPrefix}${resumeEnvPrefix}${parts.join(" ")}; echo '__SUBAGENT_DONE_'$?'__'`;
-        const launchScriptFile = join(
-          artifactDir,
-          "subagent-scripts",
-          `${name
-            .toLowerCase()
-            .replace(/[^a-z0-9\s-]/g, "")
-            .replace(/\s+/g, "-")
-            .replace(/-+/g, "-")
-            .replace(/^-|-$/g, "") || "resume"}-resume-${Date.now()}.sh`,
-        );
-        sendLongCommand(surface, command, {
-          scriptPath: launchScriptFile,
-          scriptPreamble: [
-            `# Subagent resume script for ${name}`,
-            `# Generated: ${new Date().toISOString()}`,
-            `# Session: ${sessionPath}`,
-            `# Surface: ${surface}`,
-            ...(resumeMsgFile ? [`# Resume message file: ${resumeMsgFile}`] : []),
-          ].join("\n"),
-        });
-
-        // Register as a running subagent for widget tracking
-        const running: RunningSubagent = {
-          id,
-          name,
-          task: message,
-          surface,
-          startTime,
-          sessionFile: sessionPath,
-          launchScriptFile,
-          activityFile,
-          interactive,
-          statusState: createStatusState({
-            source: "pi",
-            startTimeMs: startTime,
-          }),
-        };
-        runningSubagents.set(id, running);
         startWidgetRefresh();
         startStatusRefresh(pi);
 
@@ -2258,20 +2949,29 @@ export default function subagentsExtension(pi: ExtensionAPI) {
         const watcherAbort = new AbortController();
         running.abortController = watcherAbort;
 
-        watchSubagent(running, watcherAbort.signal)
+        watchSubagent(running, watcherAbort)
           .then((result) => {
             updateWidget();
 
-            const allEntries = getNewEntries(sessionPath, entryCountBefore);
-            const summary = findLastAssistantMessage(allEntries) ??
-              (result.errorMessage
-                ? `Subagent error: ${result.errorMessage}`
-                : result.exitCode !== 0
-                  ? `Resumed session exited with code ${result.exitCode}`
-                  : "Resumed session exited without new output");
-            const presentation = resolveResultPresentation(
-              { ...result, summary, sessionFile: sessionPath, sessionId: resumedSessionId },
-              name,
+            const allEntries = running.rpc ? [] : getNewEntries(sessionPath, entryCountBefore);
+            const summary = running.rpc
+              ? result.summary
+              : findLastAssistantMessage(allEntries) ??
+                (result.status === "timeout"
+                  ? "Subagent timed out."
+                  : result.status === "cancelled"
+                    ? "Subagent cancelled."
+                    : result.errorMessage
+                      ? `Subagent error: ${result.errorMessage}`
+                      : result.exitCode !== 0
+                        ? `Resumed session exited with code ${result.exitCode}`
+                        : "Resumed session exited without new output");
+            const presentation = withCleanupNote(
+              resolveResultPresentation(
+                { ...result, summary, sessionFile: sessionPath, sessionId: resumedSessionId },
+                name,
+              ),
+              result.cleanupError,
             );
 
             pi.sendMessage(
@@ -2286,7 +2986,9 @@ export default function subagentsExtension(pi: ExtensionAPI) {
                   elapsed: result.elapsed,
                   sessionFile: sessionPath,
                   sessionId: resumedSessionId,
+                  ...(result.status ? { status: result.status } : {}),
                   ...(result.errorMessage ? { errorMessage: result.errorMessage } : {}),
+                  ...(result.cleanupError ? { cleanupError: result.cleanupError } : {}),
                 },
               },
               { triggerTurn: true, deliverAs: "steer" },
@@ -2319,6 +3021,116 @@ export default function subagentsExtension(pi: ExtensionAPI) {
       },
     });
 
+  // ── subagent_cancel tool ──
+  // Parent-scoped: it only ever touches entries in THIS session's running map
+  // (surfaces this spawner created), never another spawner's panes. Idempotent:
+  // cancelling a name that isn't running, or is already terminal, is a no-op.
+  // Granted only to agents that can spawn (SPAWNING_TOOLS), so read-only
+  // support agents (scout, researcher) never receive it.
+  pi.registerTool({
+      name: "subagent_cancel",
+      label: "Cancel Subagent",
+      description:
+        "Cancel one of YOUR OWN running subagents by name. Idempotent: a name that is not " +
+        "running (finished, resumed-away, or never spawned) is a no-op, not an error. Only the " +
+        "named subagent's pane close is requested — unrelated panes are never touched. Any " +
+        "sub-agents it had spawned keep running: they are not in your running map and cannot " +
+        "be cancelled from here. Under Windows, closing a pane terminates its process tree on a " +
+        "best-effort basis only. A cancellation confirmation arrives automatically as a steer " +
+        "message; do not poll for it.",
+      promptSnippet:
+        "Cancel one of your own running subagents by name. Idempotent no-op when not running. " +
+        "Only the named pane is asked to close; its own children keep running and cannot be " +
+        "cancelled from here.",
+      parameters: Type.Object({
+        name: Type.String({
+          description: "Exact display name of the running subagent to cancel.",
+        }),
+      }),
+
+      renderCall(args, theme) {
+        const target = args.name ?? "(unknown)";
+        return new Text(
+          "○ " + theme.fg("toolTitle", theme.bold(target)) + theme.fg("dim", " — cancel"),
+          0,
+          0,
+        );
+      },
+
+      renderResult(result, _opts, theme) {
+        const details = result.details as any;
+        if (details?.status === "cancelled") {
+          return new Text(
+            theme.fg("success", "✓") +
+              " " +
+              theme.fg("toolTitle", theme.bold(details.name ?? "subagent")) +
+              theme.fg("dim", " — cancellation requested"),
+            0,
+            0,
+          );
+        }
+        const text = typeof result.content[0]?.text === "string" ? result.content[0]?.text : "";
+        return new Text(theme.fg("dim", text), 0, 0);
+      },
+
+      async execute(_toolCallId, params) {
+        const requestedName = params.name?.trim();
+        if (!requestedName) {
+          const err = "Provide the exact `name` of the running subagent to cancel.";
+          return { content: [{ type: "text" as const, text: err }], details: { error: err } };
+        }
+
+        const resolved = resolveRunningByName(requestedName);
+        if ("error" in resolved) {
+          // Idempotent: nothing with that name is running here — nothing to
+          // abort, no pane to close. The resolve error already lists the
+          // running names for context.
+          return {
+            content: [{ type: "text" as const, text: `Nothing to cancel. ${resolved.error}` }],
+            details: { status: "noop", requestedName },
+          };
+        }
+
+        const outcome = cancelRunByName([resolved.running], requestedName);
+        // outcome cannot be "not-running" here: the run was just resolved
+        // by name from the live map. "already-terminal" covers a run whose
+        // lifecycle already completed, timed out, or was cancelled — including
+        // a duplicate cancel of the same name.
+        if (outcome.status === "already-terminal") {
+          return {
+            content: [
+              {
+                type: "text" as const,
+                text:
+                  `Sub-agent "${requestedName}" already finished or is already being cancelled — ` +
+                  `nothing to cancel. Its result arrives as a steer message.`,
+              },
+            ],
+            details: { status: "noop", name: requestedName },
+          };
+        }
+
+        // The lifecycle flipped to "cancelled" and the watcher stops exactly
+        // this run. The session file is preserved for a same-backend resume.
+        return {
+          content: [
+            {
+              type: "text" as const,
+              text: resolved.running.rpc
+                ? `Sub-agent "${requestedName}" cancelled. Its RPC process was asked to stop; a confirmation arrives automatically as a steer message. Its session file is preserved for an RPC resume.`
+                : `Sub-agent "${requestedName}" cancelled. Closing its pane was requested (a no-op ` +
+                  `if it is already gone) and a confirmation arrives automatically as a steer message — ` +
+                  `do not poll for it. Its session file is preserved and can be resumed with ` +
+                  `subagent_message. Any sub-agents it had spawned keep running — they are not in ` +
+                  `your running map and cannot be cancelled from here. Under Windows, closing a pane ` +
+                  `terminates its process tree on a best-effort basis only.`,
+            },
+          ],
+          details: { status: "cancelled", name: requestedName, id: resolved.running.id },
+        };
+      },
+    });
+
   // /subagent command — spawn a subagent by name
   pi.registerCommand("subagent", {
     description: "Spawn a subagent: /subagent <agent> <task>",
@@ -2342,6 +3154,15 @@ export default function subagentsExtension(pi: ExtensionAPI) {
         return;
       }
 
+      // Delegation ceiling pre-check (read-only): the `subagent` tool reserves
+      // the real slot atomically when it actually opens the pane. This only
+      // fails fast, readably, and without queuing the doomed tool call.
+      const ceiling = delegationSlots.check();
+      if (!ceiling.ok) {
+        ctx.ui.notify(ceiling.refusal, "warning");
+        return;
+      }
+
       const taskText = task || `You are the ${agentName} agent. Wait for instructions.`;
       const displayName = agentName[0].toUpperCase() + agentName.slice(1);
       const toolCall = `Use subagent with agent: "${agentName}", name: "${displayName}", task: ${JSON.stringify(taskText)}`;
@@ -2359,15 +3180,18 @@ export default function subagentsExtension(pi: ExtensionAPI) {
         const name = details.name ?? "subagent";
         const exitCode = details.exitCode ?? 0;
         const errorMessage = typeof details.errorMessage === "string" ? details.errorMessage : "";
-        const failed = exitCode !== 0 || !!errorMessage;
+        const timedOut = details.status === "timeout";
+        const failed = exitCode !== 0 || !!errorMessage || timedOut;
         const elapsed = details.elapsed != null ? formatElapsed(details.elapsed) : "?";
         const bgFn = failed
           ? (text: string) => theme.bg("toolErrorBg", text)
           : (text: string) => theme.bg("toolSuccessBg", text);
         const stats = (details.stats ?? null) as SessionStats | null;
-        const icon = failed
-          ? theme.fg("error", "✗")
-          : theme.fg("success", "✓");
+        const icon = timedOut
+          ? theme.fg("warning", "⏱")
+          : failed
+            ? theme.fg("error", "✗")
+            : theme.fg("success", "✓");
         const agentTag = details.agent ? theme.fg("dim", ` (${details.agent})`) : "";
         const modelTag = stats?.model ? theme.fg("dim", ` (${stats.model})`) : "";
         const titleSegment = `${icon} ${theme.fg("toolTitle", theme.bold(name))}${agentTag}${modelTag} ${theme.fg("dim", "—")} `;
@@ -2376,7 +3200,11 @@ export default function subagentsExtension(pi: ExtensionAPI) {
         // like the in-process extension. Failure: surface the failure reason.
         let header: string;
         if (failed) {
-          const reason = errorMessage ? "failed (provider/agent error)" : `failed (exit ${exitCode})`;
+          const reason = timedOut
+            ? "timed out"
+            : errorMessage
+              ? "failed (provider/agent error)"
+              : `failed (exit ${exitCode})`;
           header = `${titleSegment}${theme.fg("error", reason)} ${theme.fg("dim", `· ${elapsed}`)}`;
         } else {
           const toolPart = stats ? `${stats.toolCount} tools · ${elapsed}` : elapsed;

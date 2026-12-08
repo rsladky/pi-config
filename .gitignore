@@ -3,6 +3,10 @@
 !/.gitignore
 !/README.md
 !/AGENTS.md
+!/APPEND_SYSTEM.md
+!/MULTI-AGENTS.md
+!/agents/
+!/agents/*.md
 !/settings.json
 !/skills/
 /skills/**
@@ -39,6 +43,8 @@
 !/extensions/**/hooks.json
 !/extensions/**/*.json.example
 !/extensions/**/*.example.json
+# RTK installs this generated extension locally.
+/extensions/rtk.ts
 # Never commit credentials or third-party dependency trees.
 /extensions/**/node_modules/
 /extensions/**/auth.json
