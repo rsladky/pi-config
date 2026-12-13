@@ -97,13 +97,14 @@ test("an ambiguous stale lock refuses before any mux call and reports manual rec
   }
 });
 
-test("admits coder, not standard-coder, and never allocates support agents", () => {  assert.deepEqual([...VISIBLE_SUBAGENTS], ["fast-coder", "coder", "complex-coder", "complex-coder-regional", "worker", "debugger"]);
+test("admits coder and tester, but not standard-coder or RPC-only support roles", () => {
+  assert.deepEqual([...VISIBLE_SUBAGENTS], ["fast-coder", "coder", "complex-coder", "complex-coder-regional", "worker", "debugger", "tester"]);
   const neverRun: MuxRunner = () => { throw new Error("must not execute"); };
   const target = { window: "layout-unit:0", owner: "root-session", rootPaneId: ROOT };
-  for (const agent of ["standard-coder", "scout", "researcher", "tester"]) {
+  for (const agent of ["standard-coder", "scout", "researcher", "researcher-regional"]) {
     assert.throws(
       () => allocateManagedPane(target, agent, neverRun),
-      /support agents must remain pane-free|is not visible/,
+      /is not eligible for a pane/,
     );
   }
 });
@@ -141,14 +142,16 @@ function rawSnapshot(mux: MuxRunner, target: ManagedLayoutTarget): string {
   return `${window}\n${panes}`;
 }
 
-test("psmux real release closes a finished worker that holds the focus and returns focus to the root", { skip: !psmuxAvailable }, () => {
+test("psmux opens a dedicated tester pane, then closes it even if it holds focus", { skip: !psmuxAvailable }, () => {
   const { mux, target, cleanup } = detachedSession();
   try {
     initializeManagedLayout(target, mux);
-    const worker = allocateManagedPane(target, "coder", mux);
-    // Focus the worker as psmux or the user may: the finished pane used to stay open.
-    mux(["select-pane", "-t", paneTarget(mux, worker.paneId)]);
-    const released = releaseManagedPane(target, worker.paneId, mux);
+    const tester = allocateManagedPane(target, "tester", mux);
+    assert.deepEqual(tester.panes.map((pane) => pane.agent), [undefined, "tester"]);
+    assert.equal(tester.activePaneId, target.rootPaneId, "the tester does not steal focus");
+    // Focus the tester as a user inspecting its output would.
+    mux(["select-pane", "-t", paneTarget(mux, tester.paneId)]);
+    const released = releaseManagedPane(target, tester.paneId, mux);
     assert.deepEqual(released.panes.map((pane) => pane.role), ["root"]);
     assert.equal(released.activePaneId, target.rootPaneId);
     assert.equal(released.panes[0].width, 120, "the idle root takes the whole width back");

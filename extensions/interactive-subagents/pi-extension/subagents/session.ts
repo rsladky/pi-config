@@ -114,7 +114,7 @@ export interface SubagentLoadout {
   cwd: string | null;
   /** PI_CODING_AGENT_DIR the subagent resolved config/extensions from, or null. */
   agentDir: string | null;
-  /** Launch backend persisted so a finished RPC support role never resumes in a pane. */
+  /** Original backend. A tester can resume in a pane if background.tester is now off. */
   backend?: "rpc";
 }
 

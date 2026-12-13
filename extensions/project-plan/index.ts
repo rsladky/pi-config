@@ -5,7 +5,7 @@ import { spawnSync } from "node:child_process";
 import { getMarkdownTheme, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Markdown, matchesKey, replaceControlCharacters, truncateToWidth, visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
-import { formatPlanTable, planRows, visibleRows, type PlanRow } from "./display.ts";
+import { formatPlanTable, planRows, type PlanRow } from "./display.ts";
 import { planSlug, purposeFilename, unusedPlanPath } from "./plan-files.ts";
 import { amendTasks, assertClean, allowGlobalFastCoder, cleanupIntegratedTask, conflictPreflight, deepSeekRole, fallbackRole, fallbackRun, freezeTaskRoles, git, integrate, prepare, readyTasks, recoverySnapshot, regionError, requireRoleInfo, runRole, validateTasks, FALLBACK_LABELS, REGION_ERROR, TASK_TYPES, type DependencyChange, type Task, type TaskRun, retryRun, respawnRun, workerName } from "./workflow.ts";
 
@@ -16,11 +16,12 @@ type PlanState = {
   path?: string; previousTools?: string[]; approvedHash?: string;
   approvedFiles?: { path: string; hash: string }[];
   amendment?: { filename: string; markdown: string; tasks: Task[]; reason: string; baseHash: string };
-  revision?: number; runs?: Record<string, TaskRun>; slug?: string; verified?: string[];
+  revision?: number; runs?: Record<string, TaskRun>; slug?: string; verified?: string[]; failedChecks?: string[];
   resolver?: string;
 };
 const ENTRY = "project-plan-state";
 const AUDIT = "project-plan-audit";
+const NOTES_TOOL = "plan_notes";
 const PLAN_TOOLS = new Set(["read", "grep", "find", "ls", "ask_user_question", "web_fetch", "web_search", "propose_plan", "plan_resolve_conflicts", "subagent"]);
 const DISPATCH_TOOLS = new Set(["read", "ask_user_question", "subagent", "subagent_message", "subagent_cancel", "plan_prepare_task", "plan_integrate_task", "plan_recover_task", "plan_fail_task", "plan_retry_task", "plan_respawn_task", "plan_verify", "plan_status", "plan_propose_amendment"]);
 const roleField = Type.Optional(Type.Union(TASK_TYPES.map((type) => Type.Literal(type))));
@@ -141,15 +142,17 @@ export default function projectPlan(pi: ExtensionAPI) {
     const tasks = state.draft?.tasks ?? [];
     const runs = state.runs ?? {};
     const rows = planRows(tasks, runs);
-    const shown = compact ? visibleRows(rows) : rows;
     const color: Record<PlanRow["state"], "success" | "accent" | "warning" | "error" | "muted"> = {
       integrated: "success", running: "accent", prepared: "accent", failed: "error", ready: "warning", blocked: "muted",
     };
     const theme = ctx.ui.theme;
-    return formatPlanTable(shown, width, {
+    const checks = state.draft?.globalTests ?? [];
+    const validations = state.failedChecks?.length ? "failed"
+      : checks.length > 0 && checks.every((check) => state.verified?.includes(check)) ? "integrated" : "blocked";
+    return formatPlanTable(rows, width, {
       measure: visibleWidth, truncate: (value, max) => truncateToWidth(value, max, "…"),
       style: (status, label) => theme.fg(color[status], label),
-    }, compact ? rows.length - shown.length : 0);
+    }, compact, validations);
   }
   function update(ctx: ExtensionContext) {
     // No plan badge: the session itself shows where the plan stands. The footer
@@ -160,16 +163,19 @@ export default function projectPlan(pi: ExtensionAPI) {
       render: (width: number) => table(width, true, ctx), invalidate() {},
     }) : undefined);
   }
+  function setToolsWithNotes(names: Iterable<string>) {
+    const registered = new Set(pi.getAllTools().map((tool) => tool.name));
+    pi.setActiveTools([...new Set([...names, NOTES_TOOL])].filter((name) => registered.has(name)));
+  }
   function activate(ctx: ExtensionContext) {
-    const names = state.phase === "planning" ? PLAN_TOOLS : DISPATCH_TOOLS;
-    pi.setActiveTools([...names].filter((name) => pi.getAllTools().some((t) => t.name === name)));
+    setToolsWithNotes(state.phase === "planning" ? PLAN_TOOLS : DISPATCH_TOOLS);
     update(ctx);
   }
   function stop(ctx: ExtensionContext) {
     const previous = state.previousTools ?? [];
     state = { phase: "off", root: "" };
     reviewPending = false;
-    pi.setActiveTools(previous);
+    setToolsWithNotes(previous);
     update(ctx);
     persist();
   }
@@ -304,6 +310,7 @@ export default function projectPlan(pi: ExtensionAPI) {
       for (const task of amendment.tasks) runs[task.id] ??= { status: "pending" };
       state.amendment = undefined;
       state.verified = [];
+      state.failedChecks = undefined;
       persist(); update(ctx);
       pi.sendUserMessage(`The user approved amendment ${destination}. Call plan_status and continue orchestrating ready tasks. Existing workers and completed commits remain unchanged.`, { deliverAs: "followUp" });
     } catch (error) {
@@ -476,6 +483,7 @@ export default function projectPlan(pi: ExtensionAPI) {
     pi.appendEntry(AUDIT, { id: task.id, plan: state.path, from: run.status, to: "integrated", commit, outcome: noCommit ?? "integrated", tests: run.tests,
       ...(approval ? { ...approval, decision: "approved", failure: run.error } : { reason: "Worker success reviewed by orchestrator" }) });
     state.verified = [];
+    state.failedChecks = undefined;
     persist(); update(ctx);
     let cleanupWarning = "";
     try { cleanupIntegratedTask(state.root, run, git(run.worktree!, "rev-parse", "HEAD")); }
@@ -548,7 +556,13 @@ export default function projectPlan(pi: ExtensionAPI) {
       assertClean(state.root, path, true);
       const [program, ...args] = testArgs(params.command);
       const result = spawnSync(program, args, { cwd: state.root, encoding: "utf8", timeout: 600_000, maxBuffer: 4 * 1024 * 1024 });
-      if (result.status !== 0 || result.error) throw new Error(`${params.command} failed: ${result.error ?? result.stderr}\n${result.stdout?.slice(-4000)}`);
+      if (result.status !== 0 || result.error) {
+        state.verified = state.verified?.filter((check) => check !== params.command);
+        state.failedChecks = [...new Set([...(state.failedChecks ?? []), params.command])];
+        persist(); update(ctx);
+        throw new Error(`${params.command} failed: ${result.error ?? result.stderr}\n${result.stdout?.slice(-4000)}`);
+      }
+      state.failedChecks = state.failedChecks?.filter((check) => check !== params.command);
       state.verified = [...new Set([...(state.verified ?? []), params.command])];
       persist(); update(ctx);
       return { content: [{ type: "text", text: `${params.command}: passed. ${result.stdout?.slice(-2000) ?? ""}` }], details: {} };
@@ -656,7 +670,7 @@ export default function projectPlan(pi: ExtensionAPI) {
     },
   });
   pi.on("tool_call", (event, ctx) => {
-    if (state.phase === "off") return;
+    if (state.phase === "off" || event.toolName === NOTES_TOOL) return;
     if (state.phase === "planning" && PLAN_TOOLS.has(event.toolName)) {
       if (event.toolName !== "subagent") return;
       const approved = resolverCall;
@@ -691,12 +705,12 @@ export default function projectPlan(pi: ExtensionAPI) {
   });
   pi.on("before_agent_start", (event) => {
     if (state.phase === "dispatch" && event.messageType === "user") return { message: { customType: "project-plan-orchestrator", display: false,
-      content: `ORCHESTRATION MODE: you may propose amendments with plan_propose_amendment (new tasks and dependency updates for pending tasks only). Ask clarifying questions when needed. Never modify integrated/running/prepared tasks or edit code directly. Proposals require the user's approval before execution changes; /plan approve reopens a deferred amendment. ${state.amendment ? "An amendment is pending: do not dispatch or integrate until approved or discarded." : "Continue the approved DAG; if a new fix is needed, propose a corrective task instead of asking the user to edit files."}` } };
+      content: `ORCHESTRATION MODE: you may propose amendments with plan_propose_amendment (new tasks and dependency updates for pending tasks only). Ask clarifying questions when needed. Never modify integrated/running/prepared tasks or edit code directly. At the user's request, use plan_notes to edit the local .agents/notes.md notebook, even while an amendment is pending. Notes are discussion, not approved scope. Proposals require the user's approval before execution changes; /plan approve reopens a deferred amendment. ${state.amendment ? "An amendment is pending: do not dispatch or integrate until approved or discarded." : "Continue the approved DAG; if a new fix is needed, propose a corrective task instead of asking the user to edit files."}` } };
     if (state.phase !== "planning") return;
     let blocker = "";
     try { planningPreflight(); } catch (error) { blocker = ` Git preflight blocks the proposal: ${String(error)}`; }
     return { message: { customType: "project-plan-instructions", display: false,
-      content: `PLAN MODE: inspect ${state.root} read-only. Ask user questions before deciding. Do not write, run shell commands or spawn agents directly. If Git has unmerged paths, call plan_resolve_conflicts before proposing a plan and wait for the user to finalize Git after the worker reports back. Ordinary dirty files are not conflicts. Submit propose_plan with a complete Markdown design, globalTests (plain executable commands), and a DAG of explicit tasks (dependencies, non-overlapping file ownership for parallel tasks, tests). For every task declare its type (implementation, diagnostic, test, exploration, research), a complexity (simple, standard or complex; required for every new task and kept for future metrics) and a short reason: the extension, not you, assigns the agent role (implementation → fast-coder/coder/complex-coder by complexity, diagnostic → debugger, test → tester, exploration → scout, research → researcher); never decide a role from a task title. Exploration and research tasks own no files and may succeed with no changes; test tasks own exactly their approved test files. Write research tasks as a public question only: no private code, local paths or project data may reach the web. Use allowNoChanges: true for verification tasks that may succeed without changes; use files: [] for read-only checks. No plan file or plan worktree is created until approval. Stop after proposing.${blocker}` } };
+      content: `PLAN MODE: inspect ${state.root} read-only. Ask user questions before deciding. The only editing exception is plan_notes for the local .agents/notes.md notebook, when the user asks to collaborate there. Treat notes as discussion, not approved scope. Do not write other files, run shell commands or spawn agents directly. If Git has unmerged paths, call plan_resolve_conflicts before proposing a plan and wait for the user to finalize Git after the worker reports back. Ordinary dirty files are not conflicts. Submit propose_plan with a complete Markdown design, globalTests (plain executable commands), and a DAG of explicit tasks (dependencies, non-overlapping file ownership for parallel tasks, tests). For every task declare its type (implementation, diagnostic, test, exploration, research), a complexity (simple, standard or complex; required for every new task and kept for future metrics) and a short reason: the extension, not you, assigns the agent role (implementation → fast-coder/coder/complex-coder by complexity, diagnostic → debugger, test → tester, exploration → scout, research → researcher); never decide a role from a task title. Exploration and research tasks own no files and may succeed with no changes; test tasks own exactly their approved test files. Write research tasks as a public question only: no private code, local paths or project data may reach the web. Use allowNoChanges: true for verification tasks that may succeed without changes; use files: [] for read-only checks. No plan file or plan worktree is created until approval. Stop after proposing.${blocker}` } };
   });
   pi.on("agent_end", async (_event, ctx) => {
     if (state.phase !== "planning" || !reviewPending || !ctx.hasUI) return;
@@ -746,7 +760,7 @@ export default function projectPlan(pi: ExtensionAPI) {
     if (state.phase === "dispatch" && (!state.draft || !Array.isArray(state.draft.tasks) || !state.runs)) state = { phase: "off", root: "" };
     reviewPending = false;
     if (state.phase !== "off") activate(ctx);
-    else pi.setActiveTools(pi.getActiveTools().filter((name) => name !== "propose_plan" && !name.startsWith("plan_")));
+    else setToolsWithNotes(pi.getActiveTools().filter((name) => name !== "propose_plan" && !name.startsWith("plan_")));
     update(ctx);
   });
 }

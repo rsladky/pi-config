@@ -20,4 +20,6 @@ RTK compresse automatiquement les sorties `bash` (builds, tests, git, recherche)
 - N'explore jamais `target/` (recherches avec `--glob '!target'`).
 - Garde un `target/` par worktree ; ne partage pas `CARGO_TARGET_DIR` entre agents.
 - Plusieurs agents qui compilent en parallèle : plafonne les jobs (`--jobs 4`) pour éviter la saturation CPU/RAM et les attentes sur le verrou Cargo.
+- `cargo clippy -p <crate>` remplace `cargo check` : leurs caches sont séparés, les enchaîner compile deux fois.
+- Tests ciblés : `cargo test -p <crate> -- --test-threads=2`.
 - Pour le détail, charge le skill `rust-verify`.

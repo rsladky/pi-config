@@ -1,7 +1,7 @@
 import { test, type TestContext } from "node:test";
 import { strict as assert } from "node:assert";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { registerHooks } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -23,11 +23,12 @@ const hooks = registerHooks({ resolve(specifier, context, next) {
   return next(specifier, context);
 } });
 const { default: projectPlan } = await import("./index.ts");
+const { default: projectNotes } = await import("../project-notes/index.ts");
 hooks.deregister();
 
 const source = (id: string, dependsOn: string[] = []): Task => ({ id, title: id, description: id, dependsOn, files: ["base.txt"], tests: ["git diff --check"] });
 
-function fixture(t: TestContext, opts: { planning?: boolean; verification?: boolean; running?: boolean; prepared?: boolean; pending?: boolean; typed?: boolean; tester?: boolean; fast?: boolean; researcher?: boolean } = {}) {
+function fixture(t: TestContext, opts: { planning?: boolean; verification?: boolean; running?: boolean; prepared?: boolean; pending?: boolean; typed?: boolean; tester?: boolean; fast?: boolean; researcher?: boolean; complete?: boolean; withNotes?: boolean } = {}) {
   const parent = mkdtempSync(join(tmpdir(), "pi-plan-tools-"));
   t.after(() => rmSync(parent, { force: true, recursive: true }));
   git(parent, "init", "-b", "main", "repo");
@@ -46,7 +47,7 @@ function fixture(t: TestContext, opts: { planning?: boolean; verification?: bool
   if (opts.fast) { task.type = "implementation"; task.complexity = "simple"; task.reason = "small change"; task.role = "fast-coder"; }
   if (opts.researcher) { task.type = "research"; task.complexity = "simple"; task.reason = "public question"; task.files = []; task.allowNoChanges = true; task.role = "researcher"; }
   const tasks = [task, source("next", [task.id])];
-  const run: TaskRun = opts.planning ? { status: "pending" } : opts.pending ? { status: "pending" } : {
+  const run: TaskRun = opts.complete ? { status: "integrated" } : opts.planning || opts.pending ? { status: "pending" } : {
     ...prepare(root, "test", task, plan), status: opts.prepared ? "prepared" : opts.running ? "running" : "failed",
     error: opts.running ? undefined : "old no-commit error",
     tests: opts.running ? undefined : [{ command: "git diff --check", outcome: "failed" }, { command: "npm test", outcome: "not-run" }],
@@ -54,17 +55,18 @@ function fixture(t: TestContext, opts: { planning?: boolean; verification?: bool
   const entries = [{ type: "custom", customType: "project-plan-state", data: {
     root, phase: opts.planning ? "planning" : "dispatch", path: plan,
     approvedHash: createHash("sha256").update(markdown).digest("hex"),
-    draft: opts.planning ? undefined : { filename: "PLAN.md", markdown, tasks, globalTests: ["git diff --check"] },
-    slug: "test", runs: { contracts: run },
+    draft: opts.planning ? undefined : { filename: "PLAN.md", markdown, tasks,
+      globalTests: opts.complete ? ["git diff --check", "git diff --check validation-base HEAD"] : ["git diff --check"] },
+    slug: "test", runs: { contracts: run, ...(opts.complete ? { next: { status: "integrated" } as const } : {}) },
   } }];
-  const tools = new Map(), events = new Map(), widgets = new Map(), statuses = new Map();
+  const tools = new Map(), commands = new Map(), events = new Map(), widgets = new Map(), statuses = new Map();
   const nested: unknown[] = [], shown: string[] = [];
-  let choice = "a", duringReview = () => {};
+  let choice = "a", duringReview = () => {}, confirmed = false;
   const theme = { fg: (_: string, text: string) => text };
   const ctx = {
     cwd: root, hasUI: true, mode: "tui", tools: [{ name: "subagent" }],
     sessionManager: { getBranch: () => structuredClone(entries) },
-    ui: { theme, setStatus: (key: string, text?: string) => statuses.set(key, text), setWidget: (key: string, content: any) => widgets.set(key, content), notify() {},
+    ui: { theme, setStatus: (key: string, text?: string) => statuses.set(key, text), setWidget: (key: string, content: any) => widgets.set(key, content), notify() {}, confirm: async () => confirmed,
       custom(factory: Function) {
         return new Promise((resolve) => {
           const overlay = factory({ terminal: { rows: 80 }, requestRender() {} }, theme, {}, resolve);
@@ -80,16 +82,27 @@ function fixture(t: TestContext, opts: { planning?: boolean; verification?: bool
       return { isError: false, result: { content: [], details: { status: "started", agent: (input as { agent?: string }).agent } } };
     },
   };
-  projectPlan({
-    registerTool: (tool: { name: string }) => tools.set(tool.name, tool), registerCommand() {},
+  let activeTools: string[] = [];
+  const pi = {
+    registerTool: (tool: { name: string }) => tools.set(tool.name, tool), registerCommand: (name: string, command: unknown) => commands.set(name, command),
     on: (name: string, handler: Function) => events.set(name, handler),
     appendEntry: (customType: string, data: any) => entries.push({ type: "custom", customType, data: structuredClone(data) }),
-    setActiveTools() {}, getAllTools: () => [...tools.values()],
-  } as unknown as Parameters<typeof projectPlan>[0]);
+    setActiveTools: (names: string[]) => { activeTools = names; },
+    getActiveTools: () => activeTools, getAllTools: () => [...tools.values()],
+  } as unknown as Parameters<typeof projectPlan>[0];
+  projectPlan(pi);
+  if (opts.withNotes) {
+    assert.equal(commands.has("notes"), false);
+    assert.equal(tools.has("plan_notes"), false);
+    projectNotes(pi);
+  }
   events.get("session_start")({}, ctx);
   return {
-    root, run, shown, nested, ctx, events, widgets, statuses,
+    root, run, shown, nested, ctx, events, widgets, statuses, activeTools: () => activeTools,
     review: (key: string, callback = () => {}) => { choice = key; duringReview = callback; },
+    confirm: (value: boolean) => { confirmed = value; },
+    command: (args: string) => commands.get("plan").handler(args, ctx),
+    notes: (args: string) => commands.get("notes").handler(args, ctx),
     call: async (name: string, params: unknown = {}) => tools.get(name).execute("tool-test", params, undefined, undefined, ctx),
     latest: () => entries.findLast((e) => e.customType === "project-plan-state")!.data.runs.contracts,
     draft: () => (entries.findLast((e) => e.customType === "project-plan-state")!.data as any).draft,
@@ -106,6 +119,57 @@ test("the plan state is not drawn in the footer or above the prompt", (t) => {
   assert.equal(f.statuses.get("project-plan"), undefined);
 });
 
+test("dispatch allows notebook edits even while an amendment is pending", async (t) => {
+  const f = fixture(t, { pending: true, withNotes: true });
+  const gate = f.events.get("tool_call");
+  assert.ok(f.activeTools().includes("plan_notes"));
+  assert.equal(gate({ toolName: "plan_notes", input: { action: "read" } }, f.ctx), undefined);
+  for (const toolName of ["edit", "write", "bash"]) assert.equal(gate({ toolName, input: {} }, f.ctx).block, true);
+  f.review("p");
+  const proposal = await f.call("plan_propose_amendment", {
+    reason: "Document an extra check",
+    addTasks: [{ ...source("review"), files: [], type: "exploration", complexity: "simple", reason: "Inspect the change", allowNoChanges: true }],
+    dependencyChanges: [],
+  });
+  assert.equal(proposal.details.approved, false);
+  f.events.get("session_start")({ reason: "reload" }, f.ctx);
+  assert.ok(f.activeTools().includes("plan_notes"));
+  assert.match(gate({ toolName: "plan_prepare_task", input: id }, f.ctx).reason, /Amendment pending/);
+  const { revision } = (await f.call("plan_notes", { action: "read" })).details;
+  const edit = { action: "edit", revision, oldText: "", newText: "Orchestration notes" };
+  assert.equal(gate({ toolName: "plan_notes", input: edit }, f.ctx), undefined);
+  await f.call("plan_notes", edit);
+  assert.equal(readFileSync(join(f.root, ".agents", "notes.md"), "utf8"), edit.newText);
+  assert.equal(git(f.root, "status", "--porcelain"), "");
+});
+
+test("standalone notes commands keep the planning edit exception and reset confirmation", async (t) => {
+  const f = fixture(t, { planning: true, withNotes: true });
+  const gate = f.events.get("tool_call");
+  assert.ok(f.activeTools().includes("plan_notes"));
+  assert.equal(gate({ toolName: "plan_notes", input: {} }, f.ctx), undefined);
+  for (const toolName of ["edit", "write", "bash"]) assert.equal(gate({ toolName, input: {} }, f.ctx).block, true);
+  const read = () => f.call("plan_notes", { action: "read" });
+  const { revision } = (await read()).details;
+  await f.call("plan_notes", { action: "edit", revision, oldText: "", newText: "Shared sketch" });
+  await f.notes("reset");
+  assert.match((await read()).content[0].text, /Shared sketch/);
+  f.confirm(true);
+  await f.command("notes reset");
+  assert.match((await read()).content[0].text, /Shared sketch/);
+  await f.notes("reset");
+  assert.doesNotMatch((await read()).content[0].text, /Shared sketch/);
+  await f.call("plan_notes", { action: "edit", revision: (await read()).details.revision, oldText: "", newText: "Archive this sketch" });
+  await f.command("cancel");
+  assert.deepEqual(f.activeTools(), ["plan_notes"]);
+  f.events.get("session_start")({ reason: "reload" }, f.ctx);
+  assert.ok(f.activeTools().includes("plan_notes"));
+  await f.notes("save");
+  assert.equal(readFileSync(join(f.root, ".agents", "notes", "notes-001.md"), "utf8"), "Archive this sketch");
+  assert.equal(readFileSync(join(f.root, ".agents", "notes.md"), "utf8"), "");
+  assert.equal(git(f.root, "status", "--porcelain"), "");
+});
+
 test("approved verification succeeds with no Git commit and releases its dependent", async (t) => {
   const f = fixture(t, { verification: true, running: true });
   const result = await f.call("plan_integrate_task", id);
@@ -114,7 +178,26 @@ test("approved verification succeeds with no Git commit and releases its depende
   assert.equal(f.latest().commit, undefined);
   assert.equal(git(f.root, "rev-parse", "HEAD"), f.run.base);
   assert.match((await f.call("plan_status")).content[0].text, /Ready: next/);
+  const widget = f.widgets.get("project-plan")({}, f.ctx.ui.theme).render(100).join("\n");
+  assert.match(widget, /✓ 1 Integrated/);
+  assert.match(widget, /next — next.*◆ Ready/);
+  assert.doesNotMatch(widget, /contracts —/);
   assert.equal(f.audit().outcome, "validée sans commit");
+});
+
+test("the widget remembers failed final checks and turns green only after all checks pass", async (t) => {
+  const f = fixture(t, { complete: true });
+  const footer = () => f.widgets.get("project-plan")({}, f.ctx.ui.theme).render(100).at(-2);
+  const command = "git diff --check validation-base HEAD";
+  assert.match(footer(), /○ Validations/);
+  await assert.rejects(f.call("plan_verify", { command }), /failed/);
+  f.events.get("session_start")({}, f.ctx);
+  assert.match(footer(), /✕ Validations/);
+  await f.call("plan_verify", { command: "git diff --check" });
+  assert.match(footer(), /✕ Validations/);
+  git(f.root, "branch", "validation-base", "HEAD");
+  await f.call("plan_verify", { command });
+  assert.match(footer(), /✓ Validations/);
 });
 
 test("unexpected no diff fails the implementation task and retains the worktree", async (t) => {

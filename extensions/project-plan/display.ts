@@ -1,6 +1,6 @@
-import { readyTasks, type Task, type TaskRun } from "./workflow.ts";
+import { readyTasks, runRole, type Task, type TaskRun } from "./workflow.ts";
 
-export type PlanRow = { task: Task; state: "integrated" | "running" | "prepared" | "failed" | "ready" | "blocked"; dependencies: string };
+export type PlanRow = { task: Task; agent: string; state: "integrated" | "running" | "prepared" | "failed" | "ready" | "blocked"; dependencies: string };
 export function planRows(tasks: Task[], runs: Record<string, TaskRun>): PlanRow[] {
   const ready = new Set(readyTasks(tasks, runs).map((task) => task.id));
   return tasks.map((task) => {
@@ -10,7 +10,7 @@ export function planRows(tasks: Task[], runs: Record<string, TaskRun>): PlanRow[
       const dep = runs[id]?.status ?? "pending";
       return `${id} ${dep === "integrated" ? "✓" : dep === "running" ? "●" : dep === "failed" ? "✕" : "○"}`;
     }).join(" · ") : "—";
-    return { task, state, dependencies };
+    return { task, agent: runRole(task, runs[task.id]), state, dependencies };
   });
 }
 
@@ -19,20 +19,34 @@ export const STATE_LABEL: Record<PlanRow["state"], string> = {
   failed: "✕ Failed", ready: "◆ Ready", blocked: "○ Blocked",
 };
 
-export function visibleRows(rows: PlanRow[], limit = 6): PlanRow[] {
-  if (rows.length <= limit) return rows;
-  // Keep active and actionable tasks visible, then fill with the original DAG order.
+type SummaryState = "integrated" | "failed" | "blocked";
+const SUMMARY_ICON: Record<SummaryState, string> = { integrated: "✓", failed: "✕", blocked: "○" };
+
+function compactRows(rows: PlanRow[]) {
+  const integratedCount = rows.filter((row) => row.state === "integrated").length;
+  const limit = integratedCount ? 5 : 6;
   const priority = ["failed", "running", "prepared", "ready"];
-  const selected = rows.filter((row) => priority.includes(row.state)).slice(0, limit);
-  for (const row of rows) if (selected.length < limit && !selected.includes(row)) selected.push(row);
-  return selected;
+  const ordered = priority.flatMap((state) => rows.filter((row) => row.state === state));
+  let blocked = rows.filter((row) => row.state === "blocked");
+  const placed = new Set(rows.filter((row) => row.state !== "blocked").map((row) => row.task.id));
+  // Show future tasks in dependency waves, preserving plan order within a wave.
+  while (blocked.length && ordered.length < limit) {
+    const next = blocked.filter((row) => row.task.dependsOn.every((id) => placed.has(id)));
+    if (!next.length) { ordered.push(...blocked); break; }
+    ordered.push(...next);
+    for (const row of next) placed.add(row.task.id);
+    blocked = blocked.filter((row) => !placed.has(row.task.id));
+  }
+  const shown = ordered.slice(0, limit);
+  return { shown, integratedCount, hiddenCount: rows.length - integratedCount - shown.length };
 }
 
 export function formatPlanTable(
-  rows: PlanRow[], width: number,
+  allRows: PlanRow[], width: number,
   text: { measure: (value: string) => number; truncate: (value: string, width: number) => string; style?: (state: PlanRow["state"], value: string) => string },
-  hiddenCount = 0,
+  compact = false, validations: SummaryState = "blocked",
 ): string[] {
+  const { shown: rows, integratedCount, hiddenCount } = compact ? compactRows(allRows) : { shown: allRows, integratedCount: 0, hiddenCount: 0 };
   const total = Math.max(8, Math.floor(width));
   const pad = (value: string, size: number) => {
     const clipped = text.truncate(value, size);
@@ -40,27 +54,43 @@ export function formatPlanTable(
   };
   const line = (content: string) => `│ ${pad(content, total - 4)} │`;
   const result = [`╭${"─".repeat(total - 2)}╮`];
-  if (total < 68) {
-    result.push(line("TASK / COMPLEXITY / STATE / DEPENDENCIES"), `├${"─".repeat(total - 2)}┤`);
+  const style = (state: PlanRow["state"], label: string) => text.style?.(state, label) ?? label;
+  let footerDivider = `├${"─".repeat(total - 2)}┤`;
+  const stateWidth = 14;
+  const agentWidth = rows.reduce((width, row) => Math.max(width, text.measure(row.agent)), "AGENT".length);
+  const remaining = total - 13 - stateWidth - agentWidth;
+  if (total < 68 || remaining < 27) {
+    result.push(line("TASK / AGENT / STATE / DEPENDENCIES"));
+    if (rows.length || !integratedCount) result.push(footerDivider);
     for (const row of rows) {
-      const state = text.style?.(row.state, STATE_LABEL[row.state]) ?? STATE_LABEL[row.state];
+      const state = style(row.state, STATE_LABEL[row.state]);
       result.push(line(`${row.task.id} — ${row.task.title}`));
-      result.push(line(`${row.task.complexity ?? "—"} · ${state}  ← ${row.dependencies}`));
+      result.push(line(`${row.agent} · ${state}  ← ${row.dependencies}`));
     }
     if (hiddenCount > 0) result.push(line(`… +${hiddenCount} more · /plan status`));
   } else {
-    const stateWidth = 14;
-    const complexityWidth = "COMPLEXITY".length;
-    const remaining = total - 13 - stateWidth - complexityWidth;
     const taskWidth = Math.min(31, Math.floor(remaining * 0.55));
     const depsWidth = remaining - taskWidth;
-    result.push(`│ ${pad("TASK", taskWidth)} │ ${pad("COMPLEXITY", complexityWidth)} │ ${pad("STATE", stateWidth)} │ ${pad("DEPENDENCIES", depsWidth)} │`);
-    result.push(`├${"─".repeat(taskWidth + 2)}┼${"─".repeat(complexityWidth + 2)}┼${"─".repeat(stateWidth + 2)}┼${"─".repeat(depsWidth + 2)}┤`);
+    result.push(`│ ${pad("TASK", taskWidth)} │ ${pad("AGENT", agentWidth)} │ ${pad("STATE", stateWidth)} │ ${pad("DEPENDENCIES", depsWidth)} │`);
+    const divider = (junction: string) => `├${[taskWidth, agentWidth, stateWidth, depsWidth].map((size) => "─".repeat(size + 2)).join(junction)}┤`;
+    if (rows.length || !integratedCount) result.push(divider("┼"));
+    footerDivider = divider("┴");
     for (const row of rows) {
-      const state = text.style?.(row.state, pad(STATE_LABEL[row.state], stateWidth)) ?? pad(STATE_LABEL[row.state], stateWidth);
-      result.push(`│ ${pad(`${row.task.id} — ${row.task.title}`, taskWidth)} │ ${pad(row.task.complexity ?? "—", complexityWidth)} │ ${state} │ ${pad(row.dependencies, depsWidth)} │`);
+      const state = style(row.state, pad(STATE_LABEL[row.state], stateWidth));
+      result.push(`│ ${pad(`${row.task.id} — ${row.task.title}`, taskWidth)} │ ${pad(row.agent, agentWidth)} │ ${state} │ ${pad(row.dependencies, depsWidth)} │`);
     }
-    if (hiddenCount > 0) result.push(`│ ${pad(`… +${hiddenCount} more`, taskWidth)} │ ${pad("", complexityWidth)} │ ${pad("", stateWidth)} │ ${pad("/plan status", depsWidth)} │`);
+    if (hiddenCount > 0) result.push(`│ ${pad(`… +${hiddenCount} more`, taskWidth)} │ ${pad("", agentWidth)} │ ${pad("", stateWidth)} │ ${pad("/plan status", depsWidth)} │`);
+  }
+  if (integratedCount) {
+    // shortcut: infer Docs from approved paths until the plan has an explicit docs marker.
+    const docs = allRows.filter(({ task }) => task.files.some((file) => /(?:^|[\\/])docs?[\\/]|\.(?:md|mdx|rst|adoc)$/i.test(file)));
+    const docsState = docs.some((row) => row.state === "failed") ? "failed"
+      : docs.length > 0 && docs.every((row) => row.state === "integrated") ? "integrated" : "blocked";
+    result.push(footerDivider, line([
+      style("integrated", `✓ ${integratedCount} Integrated`),
+      `${style(validations, SUMMARY_ICON[validations])} Validations`,
+      `${style(docsState, SUMMARY_ICON[docsState])} Docs`,
+    ].join(" · ")));
   }
   result.push(`╰${"─".repeat(total - 2)}╯`);
   return result;

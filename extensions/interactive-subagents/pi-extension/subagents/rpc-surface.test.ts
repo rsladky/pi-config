@@ -16,7 +16,7 @@ import { PiRpcChild, JsonlReader, buildChildEnv, type PiRpcChildOptions } from "
 import { __test__ } from "./index.ts";
 import { readSubagentLoadout } from "./session.ts";
 import { cancelRunByName } from "./lifecycle.ts";
-import { assertRpcRoleContract, verifyLinkedGitWorktree } from "./rpc-roles.ts";
+import { assertRpcRoleContract, assertTesterWorktree, verifyLinkedGitWorktree } from "./rpc-roles.ts";
 
 // ── Fake child: speaks the Pi 1.7 RPC JSONL protocol ──────────────────────────
 
@@ -604,6 +604,49 @@ test("Scout RPC cancellation reuses lifecycle guards and preserves the session",
 	}
 });
 
+for (const [mode, expected] of Object.entries({
+	active: ["done"],
+	cancelled: ["cancelled"],
+	failed: ["cleanup failed"],
+	shutdown: [],
+	"shutdown-failed": [],
+})) {
+	test(`watcher reports only to a live parent session (${mode})`, async () => {
+		const session = new AbortController();
+		const cleanupStarted = Promise.withResolvers<void>();
+		const cleanup = Promise.withResolvers<void>();
+		const running = {
+			id: "reporting-test",
+			name: "reporting-test",
+			task: "test",
+			startTime: Date.now(),
+			sessionFile: "",
+			rpc: {
+				run: async () => ({ text: "done", aborted: false }),
+				send: async () => ({}),
+				abort() {},
+				stop() {
+					cleanupStarted.resolve();
+					return cleanup.promise;
+				},
+			},
+		} as Parameters<typeof __test__.watchAndReportSubagent>[0];
+		const delivered: string[] = [];
+		const completion = __test__.watchAndReportSubagent(
+			running, session.signal,
+			(result) => delivered.push(result.status ?? result.summary),
+			(error) => delivered.push(error.message),
+		);
+		if (mode === "cancelled") running.abortController!.abort();
+		await cleanupStarted.promise;
+		if (mode.startsWith("shutdown")) session.abort();
+		if (mode.endsWith("failed")) cleanup.reject(new Error("cleanup failed"));
+		else cleanup.resolve();
+		await completion;
+		assert.deepEqual(delivered, expected);
+	});
+}
+
 // ── Background switches and strict role contracts ────────────────────────────
 
 const ALL_OFF = { scout: false, researcher: false, tester: false };
@@ -719,6 +762,16 @@ function gitAvailable(): boolean {
 		return false;
 	}
 }
+
+test("a finished RPC tester can resume in a pane without changing other roles' backends", () => {
+	const rpcTester = { agent: "tester", backend: "rpc" } as const;
+	assert.equal(__test__.shouldResumeOverRpc(rpcTester, ALL_OFF), false);
+	assert.equal(__test__.shouldResumeOverRpc(rpcTester, { ...ALL_OFF, tester: true }), true);
+	assert.equal(__test__.shouldResumeOverRpc({ agent: "tester" }, { ...ALL_OFF, tester: true }), false);
+	for (const agent of ["scout", "researcher", "researcher-regional"]) {
+		assert.equal(__test__.shouldResumeOverRpc({ agent, backend: "rpc" }, ALL_OFF), true);
+	}
+});
 
 test("background switches select only their support roles; researcher-regional follows researcher", () => {
 	assert.equal(__test__.shouldUseRpcBackend("scout", { ...ALL_OFF, scout: true }), true);
@@ -995,6 +1048,9 @@ test("Tester RPC refuses the main checkout or a missing cwd before starting", as
 	try {
 		const { repo, worktree } = makeLinkedWorktree(root);
 		assert.equal(verifyLinkedGitWorktree(repo).ok, false);
+		assert.doesNotThrow(() => assertTesterWorktree(worktree));
+		assert.throws(() => assertTesterWorktree(repo), /not a verified linked Git worktree/);
+		assert.throws(() => assertTesterWorktree(null), /requires an explicit cwd/);
 		const contract = {
 			agent: "tester",
 			toolAllowlist: "read,grep,find,ls,edit,write,bash",

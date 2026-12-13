@@ -1,6 +1,7 @@
 # Allowlist: only configuration sources and documentation can be committed.
 /*
 !/.gitignore
+!/.gitattributes
 !/README.md
 !/AGENTS.md
 !/APPEND_SYSTEM.md
@@ -8,6 +9,9 @@
 !/agents/
 !/agents/*.md
 !/settings.json
+!/local/
+/local/*
+!/local/phone-alerts.ts
 !/skills/
 /skills/**
 !/skills/**/

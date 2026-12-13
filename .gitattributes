@@ -1,0 +1,2 @@
+# The subagent profile reader requires LF frontmatter delimiters.
+/agents/*.md text eol=lf

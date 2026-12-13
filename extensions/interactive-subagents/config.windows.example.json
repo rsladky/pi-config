@@ -8,6 +8,6 @@
   "background": {
     "scout": true,
     "researcher": true,
-    "tester": true
+    "tester": false
   }
 }

@@ -85,6 +85,7 @@ import { RunLifecycle, cancelRunByName, resolveExitOutcome, type CancellableRun 
 import { PiRpcChild, type PiRpcChildOptions, type RpcRecord } from "./rpc-surface.ts";
 import {
   assertRpcRoleContract,
+  assertTesterWorktree,
   shouldUseRpcBackend as roleShouldUseRpcBackend,
 } from "./rpc-roles.ts";
 
@@ -621,7 +622,7 @@ function resolveManagedLayoutRuntime(sessionId: string): ManagedLayoutRuntime {
 /**
  * Refusal for a pane path in managed mode; undefined means the pane may be
  * allocated. Only visible agents get a pane, and only through the managed
- * allocator: support roles must stay pane-free through their RPC backend.
+ * allocator: scouts and researchers must use their RPC backend.
  */
 function managedPaneRefusal(agent: string | undefined): string | undefined {
   if (!managedLayoutRuntime.active) return undefined;
@@ -632,8 +633,8 @@ function managedPaneRefusal(agent: string | undefined): string | undefined {
   const who = agent ? `agent "${agent}"` : "an unnamed agent";
   return (
     `Managed layout is active: ${who} cannot have a pane (visible agents: ` +
-    `${[...VISIBLE_SUBAGENTS].join(", ")}). Support roles must use their pane-free RPC ` +
-    `backend (background.scout/researcher/tester in config.json). No legacy pane was opened.`
+    `${[...VISIBLE_SUBAGENTS].join(", ")}). Scouts and researchers must use their pane-free RPC ` +
+    `backend (background.scout/researcher in config.json). No legacy pane was opened.`
   );
 }
 
@@ -1371,6 +1372,10 @@ function shouldUseRpcBackend(
   return roleShouldUseRpcBackend(agent, config);
 }
 
+function shouldResumeOverRpc(loadout: Pick<SubagentLoadout, "agent" | "backend">, config = backgroundConfig): boolean {
+  return loadout.backend === "rpc" && (loadout.agent !== "tester" || config.tester);
+}
+
 type RpcChildFactory = (options: PiRpcChildOptions) => PiRpcChild;
 
 function observeRpcRecord(
@@ -1489,11 +1494,13 @@ export const __test__ = {
   resolveResultPresentation,
   resolveResumeLaunchBehavior,
   shouldUseRpcBackend,
+  shouldResumeOverRpc,
   assertRpcRoleContract,
   buildSandboxArgs,
   createRpcRunning,
   launchSubagent,
   watchSubagent,
+  watchAndReportSubagent,
   runningSubagents,
   formatElapsed,
   formatTokens,
@@ -1560,6 +1567,7 @@ async function launchSubagent(
   const artifactDir = getArtifactDir(ctx.sessionManager.getSessionDir(), sessionId);
 
   const { effectiveCwd, localAgentDir, effectiveAgentDir } = resolveSubagentPaths(params, agentDefs);
+  if (!useRpc && params.agent === "tester") assertTesterWorktree(effectiveCwd);
   const targetCwdForSession = effectiveCwd ?? ctx.cwd;
   const sessionDir = getDefaultSessionDirFor(targetCwdForSession, effectiveAgentDir);
 
@@ -1760,7 +1768,10 @@ async function launchSubagent(
   // spawning toolset), we disable global extension discovery and re-enable only
   // the extensions backing the whitelisted tools. Bare/fork spawns with no tool
   // restriction keep their full default toolset and all global extensions.
-  const toolAllowlist = buildSubagentToolAllowlist(effectiveTools, { grantSpawning });
+  const toolAllowlist = buildSubagentToolAllowlist(effectiveTools, {
+    grantSpawning,
+    includeControlTools: params.agent !== "tester",
+  });
 
   // Snapshot the fully-resolved sandbox beside the session file so a later
   // `subagent_message({ name })` resume can replay the exact same
@@ -2013,6 +2024,7 @@ function terminalSubagentResult(
 async function watchSubagent(
   running: RunningSubagent,
   watcher: AbortController,
+  sessionSignal = getModuleAbortSignal(),
 ): Promise<SubagentResult> {
   const { name, task, surface, startTime, sessionFile } = running;
 
@@ -2027,7 +2039,7 @@ async function watchSubagent(
   });
   running.lifecycle = lifecycle;
   lifecycle.arm();
-  const signal = AbortSignal.any([watcher.signal, getModuleAbortSignal()]);
+  const signal = AbortSignal.any([watcher.signal, sessionSignal]);
   const abortRpc = () => running.rpc?.abort();
   if (running.rpc) {
     if (signal.aborted) abortRpc();
@@ -2057,6 +2069,7 @@ async function watchSubagent(
         // the poll instead of hanging, and its close is reconciled below.
         missingSurface: running.managedLayout ? "error" : undefined,
         onTick() {
+          if (signal.aborted) return;
           observeRunningSubagent(running);
           deliverPendingQuestion(running);
         },
@@ -2191,11 +2204,31 @@ async function watchSubagent(
   }
 }
 
+function watchAndReportSubagent(
+  running: RunningSubagent,
+  sessionSignal: AbortSignal,
+  onResult: (result: SubagentResult) => void,
+  onError: (error: any) => void,
+): Promise<void> {
+  const watcher = new AbortController();
+  running.abortController = watcher;
+  // Cleanup can outlive the session. Guard delivery using the original session
+  // signal, not the per-run signal (cancel and timeout still report normally).
+  return watchSubagent(running, watcher, sessionSignal)
+    .then((result) => {
+      if (!sessionSignal.aborted) onResult(result);
+    })
+    .catch((error) => {
+      if (!sessionSignal.aborted) onError(error);
+    })
+    .catch((error) => console.error("Could not report subagent result:", error));
+}
+
 export default function subagentsExtension(pi: ExtensionAPI) {
-  latestPi = pi;
   // Capture the UI context for widget updates
   pi.on("session_start", (_event, ctx) => {
     latestCtx = ctx;
+    latestPi = pi;
     // Managed layout is resolved once per session: the root owns the full
     // window until a visible worker splits it, a nested manager inherits the
     // target. A refusal is reported here and repeated by every pane-opening
@@ -2222,6 +2255,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
     // The captured ctx dies with this session (including /reload), so the timer
     // restarting from it would only throw.
     latestCtx = null;
+    latestPi = null;
     stopWidgetRefresh();
     if (statusInterval) {
       clearInterval(statusInterval);
@@ -2375,6 +2409,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
         // every name already in the registry — so names stay unique across the
         // whole session, running or finished. The name is reserved inside the
         // try below so the single finally protects both reservations.
+        const sessionSignal = getModuleAbortSignal();
         let reservedName: string | null = null;
         let running;
         try {
@@ -2404,18 +2439,17 @@ export default function subagentsExtension(pi: ExtensionAPI) {
           sessionId: getSessionId(running.sessionFile),
         });
 
-        // Create a separate AbortController for the watcher
-        // (the tool's signal completes when we return)
-        const watcherAbort = new AbortController();
-        running.abortController = watcherAbort;
-
-        // Start widget refresh and status supervision when the first agent launches
-        startWidgetRefresh();
-        startStatusRefresh(pi);
+        // Launch may have finished while the parent was shutting down.
+        if (!sessionSignal.aborted) {
+          startWidgetRefresh();
+          startStatusRefresh(pi);
+        }
 
         // Fire-and-forget: start watching in background
-        watchSubagent(running, watcherAbort)
-          .then((result) => {
+        void watchAndReportSubagent(
+          running,
+          sessionSignal,
+          (result) => {
             updateWidget(); // reflect removal from Map immediately
 
             const presentation = withCleanupNote(
@@ -2445,8 +2479,8 @@ export default function subagentsExtension(pi: ExtensionAPI) {
               },
               { triggerTurn: true, deliverAs: "steer" },
             );
-          })
-          .catch((err) => {
+          },
+          (err) => {
             updateWidget();
             pi.sendMessage(
               {
@@ -2457,7 +2491,8 @@ export default function subagentsExtension(pi: ExtensionAPI) {
               },
               { triggerTurn: true, deliverAs: "steer" },
             );
-          });
+          },
+        );
 
         // Return immediately
         return {
@@ -2736,14 +2771,14 @@ export default function subagentsExtension(pi: ExtensionAPI) {
           return { content: [{ type: "text" as const, text: err }], details: { error: err } };
         }
 
-        if (loadout.backend !== "rpc" && !isMuxAvailable()) {
+        const useRpc = shouldResumeOverRpc(loadout);
+        if (!useRpc && !isMuxAvailable()) {
           return muxUnavailableResult();
         }
 
-        // A resume reuses the backend that opened the pane. In managed mode an
-        // inherited or newly allocated pane must still be a visible managed
-        // pane; there is no legacy fallback.
-        if (loadout.backend !== "rpc") {
+        // A tester can move from RPC to a pane without changing its sandbox.
+        // In managed mode, every resumed pane still uses the managed allocator.
+        if (!useRpc) {
           const managedRefusal = managedPaneRefusal(loadout.agent ?? undefined);
           if (managedRefusal) {
             return {
@@ -2793,7 +2828,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
         let running: RunningSubagent;
         let launchScriptFile: string | undefined;
         try {
-          if (loadout.backend === "rpc") {
+          if (useRpc) {
             running = createRpcRunning({
               id,
               name,
@@ -2805,6 +2840,8 @@ export default function subagentsExtension(pi: ExtensionAPI) {
               artifactDir: parentArtifactDir,
             });
           } else {
+          if (loadout.backend === "rpc") assertRpcRoleContract(loadout);
+          else if (loadout.agent === "tester") assertTesterWorktree(loadout.cwd);
           surface = createSubagentSurface(
             name,
             loadout.agent ?? undefined,
@@ -2946,11 +2983,10 @@ export default function subagentsExtension(pi: ExtensionAPI) {
         startStatusRefresh(pi);
 
         // Fire-and-forget watcher
-        const watcherAbort = new AbortController();
-        running.abortController = watcherAbort;
-
-        watchSubagent(running, watcherAbort)
-          .then((result) => {
+        void watchAndReportSubagent(
+          running,
+          getModuleAbortSignal(),
+          (result) => {
             updateWidget();
 
             const allEntries = running.rpc ? [] : getNewEntries(sessionPath, entryCountBefore);
@@ -2993,8 +3029,8 @@ export default function subagentsExtension(pi: ExtensionAPI) {
               },
               { triggerTurn: true, deliverAs: "steer" },
             );
-          })
-          .catch((err) => {
+          },
+          (err) => {
             updateWidget();
             pi.sendMessage(
               {
@@ -3005,7 +3041,8 @@ export default function subagentsExtension(pi: ExtensionAPI) {
               },
               { triggerTurn: true, deliverAs: "steer" },
             );
-          });
+          },
+        );
 
         return {
           content: [{ type: "text", text: `Session "${name}" resumed.` }],
@@ -3111,13 +3148,13 @@ export default function subagentsExtension(pi: ExtensionAPI) {
         }
 
         // The lifecycle flipped to "cancelled" and the watcher stops exactly
-        // this run. The session file is preserved for a same-backend resume.
+        // this run. The session file is preserved for resume.
         return {
           content: [
             {
               type: "text" as const,
               text: resolved.running.rpc
-                ? `Sub-agent "${requestedName}" cancelled. Its RPC process was asked to stop; a confirmation arrives automatically as a steer message. Its session file is preserved for an RPC resume.`
+                ? `Sub-agent "${requestedName}" cancelled. Its RPC process was asked to stop; a confirmation arrives automatically as a steer message. Its session file is preserved for resume.`
                 : `Sub-agent "${requestedName}" cancelled. Closing its pane was requested (a no-op ` +
                   `if it is already gone) and a confirmation arrives automatically as a steer message — ` +
                   `do not poll for it. Its session file is preserved and can be resumed with ` +

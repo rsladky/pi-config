@@ -149,6 +149,16 @@ export function verifyLinkedGitWorktree(cwd: string | null | undefined): Worktre
 	return { ok: true, gitDir: resolvedGitDir, commonDir: resolvedCommonDir };
 }
 
+export function assertTesterWorktree(cwd: string | null | undefined): void {
+	if (!cwd) {
+		throw new Error("Tester requires an explicit cwd pointing at a linked Git worktree; no process was started.");
+	}
+	const worktree = verifyLinkedGitWorktree(cwd);
+	if (!worktree.ok) {
+		throw new Error(`Tester cwd is not a verified linked Git worktree (${worktree.reason}); no process was started.`);
+	}
+}
+
 // ── Contract enforcement ─────────────────────────────────────────────────────
 
 export interface RpcRoleContractParams {
@@ -215,20 +225,7 @@ export function assertRpcRoleContract(params: RpcRoleContractParams): RpcRole {
 		);
 	}
 
-	if (role === "tester") {
-		if (!params.cwd) {
-			throw new Error(
-				"RPC Tester requires an explicit cwd pointing at a linked Git worktree; no process was started.",
-			);
-		}
-		const worktree = verifyLinkedGitWorktree(params.cwd);
-		if (!worktree.ok) {
-			throw new Error(
-				`RPC Tester cwd is not a verified linked Git worktree (${worktree.reason}); ` +
-					`no process was started.`,
-			);
-		}
-	}
+	if (role === "tester") assertTesterWorktree(params.cwd);
 
 	return role;
 }

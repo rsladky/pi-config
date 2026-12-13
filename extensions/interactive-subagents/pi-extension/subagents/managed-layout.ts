@@ -22,7 +22,7 @@ import { readSubagentConfigFile } from "./status.ts";
  * owner's lock between a stale check and unlink.
  */
 
-/** Visible roles supported by the opt-in psmux layout. Support agents stay pane-free here. */
+/** Roles allowed to open a pane in the opt-in psmux layout. */
 export const VISIBLE_SUBAGENTS = new Set([
   "fast-coder",
   "coder",
@@ -30,6 +30,7 @@ export const VISIBLE_SUBAGENTS = new Set([
   "complex-coder-regional",
   "worker",
   "debugger",
+  "tester",
 ]);
 
 export const MIN_VISIBLE_PANE_HEIGHT = 10;
@@ -785,7 +786,7 @@ function allocateManagedPaneUnlocked(
 ): ManagedAllocationResult {
   validateTarget(target);
   if (!VISIBLE_SUBAGENTS.has(agent)) {
-    refuse(`agent ${JSON.stringify(agent)} is not visible; support agents must remain pane-free in this layout`);
+    refuse(`agent ${JSON.stringify(agent)} is not eligible for a pane in this layout`);
   }
   const before = readWindow(run, target.window);
   const stable = verifyStable(target, before);
