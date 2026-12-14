@@ -80,7 +80,12 @@ test("isolated worker commit integrates only owned files and preserves main bran
     const run = prepare(root, "test-12345678", spec, planPath);
     assert.notEqual(run.worktree, root);
     writeFileSync(join(run.worktree!, "feature.txt"), "done");
+    // Pin the worker's committer date: an unpinned commit made in the same second
+    // as the cherry-pick would hash identically to its cherry-pick (git reuses the
+    // object when tree, parent, author, committer and message all match).
+    process.env.GIT_COMMITTER_DATE = "2001-01-01T00:00:00 +0000";
     git(run.worktree!, "add", "feature.txt"); git(run.worktree!, "commit", "-m", "feature");
+    delete process.env.GIT_COMMITTER_DATE;
     assert.equal(git(root, "status", "--porcelain"), "");
     assert.throws(() => integrate(root, run, task("worker", [], ["other.txt"]), planPath), /outside task ownership/);
     const integrated = integrate(root, run, spec, planPath);
